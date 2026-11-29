@@ -554,7 +554,9 @@ mk_add_options BUILD_OFFICIAL=1
 # so cargo used every core (NUM_JOBS=32 on the x86_64 PGO build) and the
 # OOM killer killed force-cargo-library-build (ABF 684003).
 mk_add_options MOZ_MAKE_FLAGS="$SMP_FLAGS"
-export MOZ_SERVICES_SYNC=1
+# MOZ_SERVICES_SYNC is a project_flag. Thunderbird 162 accepts it only from
+# imply_option, and comm/mail leaves Sync off until its servers exist.
+# Exporting it makes configure abort (ABF 703202).
 export TAR=gtar
 export PYTHON3=%build_py
 mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj
@@ -663,7 +665,6 @@ cd -
 %endif
 
 export MOZ_NOSPAM=1
-export MOZ_SERVICES_SYNC=1
 export MACH_NO_WRITE_TIMES=1
 # CPython 3.15 enables its experimental JIT by default. That JIT
 # segfaults in mozpack JarStruct while packager.py writes omni.ja
