@@ -1,0 +1,446 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Wed, 25 Nov 2026 13:00:28 +0100
+Subject: [PATCH] Bug 2054387 - Qt: keep compositor snap per node.
+
+The title and the comments started stepping with the video. The
+compositor offset slot was shared by every node with the same layout
+origin and the same device-pixel column. A live page adds and removes
+those nodes (comments, the view count, the player), and whichever one
+wrote the slot last stuck the others inside the 0.05 band.
+
+Keep a per-node id across scene rebuilds. Reuse it only when exactly
+one old node and one new node have the same match: a scroll's external
+id, or a sticky or reference frame's parent plus its layout origin and
+transform. Anything ambiguous gets a fresh id, so it rounds on its own
+instead of taking a neighbor's pixel.
+
+The 0.05 device-px band and the 1/128 quantum are unchanged. A wobble
+inside the band sticks, a real move past it still steps one pixel, and
+the first frame with no history still rounds half-away.
+
+--- a/gfx/wr/webrender/src/spatial_node.rs
++++ b/gfx/wr/webrender/src/spatial_node.rs
+@@ -233,6 +233,13 @@
+     /// wiped by `apply_updates`, so hysteresis is keyed by this instead.
+     #[cfg_attr(feature = "replay", serde(default))]
+     pub snap_group: u64,
++
++    /// Identity of this node's compositor-offset slot (`SNAP_TAG_RELATIVE`).
++    /// `apply_updates` reuses it when this node is the only match for its
++    /// layout key and assigns a fresh one otherwise. Keying that slot by a
++    /// shared origin put every such element on one pixel.
++    #[cfg_attr(feature = "replay", serde(default))]
++    pub snap_id: u64,
+ }
+ 
+ /// Grid that a device-space offset is quantized to just before it is rounded
+@@ -340,9 +347,9 @@
+ /// raw device value being rounded: floor of that value is stable across a
+ /// wobble around n+0.5, but keying a rect slot on the device floor would split
+ /// two rects that share a column, and keying on the raw value would miss every
+-/// frame. `SNAP_TAG_RELATIVE` stores that floor in `c` anyway. Its layout
+-/// anchor is not unique, and the floor separates two anchors that land in
+-/// different columns.
++/// frame. `SNAP_TAG_RELATIVE` does not store a floor. `a`/`b` are the node's
++/// `snap_id` and `c` is the axis. A shared floor aliased separate elements
++/// onto one pixel, so the title and the comments stepped with the video.
+ #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+ pub(crate) struct SnapSlotKey {
+     pub group: u64,
+@@ -686,43 +693,6 @@
+         )
+     }
+ 
+-    /// Slot identity for one axis of `SNAP_TAG_RELATIVE`.
+-    ///
+-    /// `apply_updates` reassigns spatial-node indices on every scene build.
+-    /// Keying the compositor offset on that index drops the previous pixel
+-    /// whenever a live page rebuilds (chat, captions, the player clock), and
+-    /// the next frame stateless-rounds. A value sitting on either side of
+-    /// n+0.5 then steps the whole slice by a pixel. The layout anchor survives
+-    /// the rebuild: a scroll frame's external id, a sticky frame's frame rect,
+-    /// a reference frame's origin. `axis_bucket` is the floor of the device
+-    /// offset being rounded. It stays put while that offset wobbles around
+-    /// n+0.5, and it separates two anchors that share a layout origin but sit
+-    /// in different device columns. Two anchors inside one device pixel share
+-    /// the slot. Outside the 0.05 band each still takes its own pixel; inside
+-    /// the band, sharing keeps them on one pixel.
+-    pub(crate) fn relative_snap_anchor(&self, axis_bucket: i32, axis: u32) -> (i32, i32, i32, i32) {
+-        let (a, b) = match self.node_type {
+-            SpatialNodeType::ScrollFrame(ref info) => {
+-                let ExternalScrollId(scroll, pipeline) = info.external_id;
+-                (
+-                    scroll as i32,
+-                    (scroll >> 32) as i32
+-                        ^ pipeline.0 as i32
+-                        ^ (pipeline.1 as i32).wrapping_mul(0x9E37),
+-                )
+-            }
+-            SpatialNodeType::StickyFrame(ref info) => (
+-                bucket_coord(info.frame_rect.min.x),
+-                bucket_coord(info.frame_rect.min.y),
+-            ),
+-            SpatialNodeType::ReferenceFrame(ref info) => (
+-                bucket_coord(info.origin_in_parent_reference_frame.x),
+-                bucket_coord(info.origin_in_parent_reference_frame.y),
+-            ),
+-        };
+-        (a, b, axis_bucket, axis as i32)
+-    }
+-
+     pub fn set_scroll_offsets(&mut self, mut offsets: Vec<SampledScrollOffset>) -> bool {
+         debug_assert!(offsets.len() > 0);
+ 
+--- a/gfx/wr/webrender/src/spatial_tree.rs
++++ b/gfx/wr/webrender/src/spatial_tree.rs
+@@ -11,7 +11,9 @@
+ use crate::print_tree::{PrintableTree, PrintTree, PrintTreePrinter};
+ use crate::scene::SceneProperties;
+ use crate::spatial_node::{ReferenceFrameInfo, SpatialNode, SpatialNodeDescriptor, SpatialNodeType, StickyFrameInfo};
+-use crate::spatial_node::{note_snap_group, pipeline_snap_group, scroll_snap_group};
++use crate::spatial_node::{
++    bucket_coord, note_snap_group, pipeline_snap_group, scroll_snap_group,
++};
+ use crate::spatial_node::{ScrollFrameInfo, ScrollFrameKind, SceneSpatialNode, SpatialNodeInfo};
+ use crate::util::{FastTransform, LayoutToWorldFastTransform, MatrixHelpers, ScaleOffset, scale_factors};
+ use smallvec::SmallVec;
+@@ -695,6 +697,139 @@
+     }
+ }
+ 
++/// Layout identity of a sticky frame or a reference frame after indices are
++/// reassigned. Scrolls are not included; they match on `ExternalScrollId`.
++/// The device offset being snapped is not part of the key. Including it would
++/// drop the slot on the wobble the slot exists to absorb.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++enum NodeSnapKey {
++    Sticky {
++        pipeline: PipelineId,
++        x: i32,
++        y: i32,
++    },
++    Reference {
++        pipeline: PipelineId,
++        origin_x: i32,
++        origin_y: i32,
++        kind: u8,
++        tx: i32,
++        ty: i32,
++        binding: u64,
++    },
++}
++
++/// One retained id, or more than one. Only `One` with a non-zero id can be
++/// reused, and only when the new tree also has exactly one node for the key.
++#[derive(Clone, Copy)]
++enum SnapIdChoice {
++    One(u64),
++    Many,
++}
++
++#[derive(Clone, Copy)]
++enum SnapKeyCount {
++    One,
++    Many,
++}
++
++fn note_snap_id<K>(map: &mut FastHashMap<K, SnapIdChoice>, key: K, id: u64)
++where
++    K: Eq + std::hash::Hash,
++{
++    use std::collections::hash_map::Entry;
++    match map.entry(key) {
++        Entry::Vacant(slot) => {
++            slot.insert(SnapIdChoice::One(id));
++        }
++        Entry::Occupied(mut slot) => {
++            slot.insert(SnapIdChoice::Many);
++        }
++    }
++}
++
++fn note_snap_count<K>(map: &mut FastHashMap<K, SnapKeyCount>, key: K)
++where
++    K: Eq + std::hash::Hash,
++{
++    use std::collections::hash_map::Entry;
++    match map.entry(key) {
++        Entry::Vacant(slot) => {
++            slot.insert(SnapKeyCount::One);
++        }
++        Entry::Occupied(mut slot) => {
++            slot.insert(SnapKeyCount::Many);
++        }
++    }
++}
++
++fn reusable_snap_id(slot: Option<&SnapIdChoice>, new_is_unique: bool) -> Option<u64> {
++    if !new_is_unique {
++        return None;
++    }
++    match slot {
++        Some(&SnapIdChoice::One(id)) if id != 0 => Some(id),
++        _ => None,
++    }
++}
++
++/// `Transform` uses bits 0..2. `Perspective` is 8 or 9, so the two kinds do
++/// not collide. Two perspectives under one parent are not given an occurrence
++/// index; if both exist, neither keeps an id.
++fn reference_kind_tag(kind: ReferenceFrameKind) -> u8 {
++    match kind {
++        ReferenceFrameKind::Transform {
++            is_2d_scale_translation,
++            should_snap,
++            paired_with_perspective,
++        } => {
++            u8::from(is_2d_scale_translation)
++                | (u8::from(should_snap) << 1)
++                | (u8::from(paired_with_perspective) << 2)
++        }
++        ReferenceFrameKind::Perspective {
++            scrolling_relative_to: None,
++        } => 8,
++        ReferenceFrameKind::Perspective {
++            scrolling_relative_to: Some(_),
++        } => 9,
++    }
++}
++
++/// Floor of a static translation. An animated binding contributes its id, not
++/// the sampled value, so one frame of the animation is not a new node.
++/// `binding` 0 is a static value; a binding id is stored plus one so uid 0 is
++/// not confused with that.
++fn reference_translation(transform: &PropertyBinding<LayoutTransform>) -> (i32, i32, u64) {
++    match transform {
++        PropertyBinding::Value(m) => (bucket_coord(m.m41), bucket_coord(m.m42), 0),
++        PropertyBinding::Binding(key, _) => (0, 0, key.id.to_u64().wrapping_add(1)),
++    }
++}
++
++fn node_snap_key(node: &SpatialNode) -> Option<NodeSnapKey> {
++    Some(match node.node_type {
++        SpatialNodeType::ScrollFrame(_) => return None,
++        SpatialNodeType::StickyFrame(ref info) => NodeSnapKey::Sticky {
++            pipeline: node.pipeline_id,
++            x: bucket_coord(info.frame_rect.min.x),
++            y: bucket_coord(info.frame_rect.min.y),
++        },
++        SpatialNodeType::ReferenceFrame(ref info) => {
++            let (tx, ty, binding) = reference_translation(&info.source_transform);
++            NodeSnapKey::Reference {
++                pipeline: node.pipeline_id,
++                origin_x: bucket_coord(info.origin_in_parent_reference_frame.x),
++                origin_y: bucket_coord(info.origin_in_parent_reference_frame.y),
++                kind: reference_kind_tag(info.kind),
++                tx,
++                ty,
++                binding,
++            }
++        }
++    })
++}
++
+ impl SpatialTree {
+     pub fn new() -> Self {
+         SpatialTree {
+@@ -759,7 +894,9 @@
+         updates: SpatialTreeUpdates,
+     ) {
+         self.root_reference_frame_index = updates.root_reference_frame_index;
+-        self.spatial_nodes.clear();
++        // Indices are reassigned below. Hold the old nodes so a node that is
++        // still the same element can keep its compositor-offset snap id.
++        let old_nodes = std::mem::take(&mut self.spatial_nodes);
+ 
+         for SpatialTreeUpdate { index, parent, descriptor } in updates.updates {
+             debug_assert_eq!(index, self.spatial_nodes.len());
+@@ -784,9 +921,12 @@
+                 is_slice_root: false,
+                 slice_root_snap_offset: WorldVector2D::zero(),
+                 snap_group: 0,
++                snap_id: 0,
+             });
+         }
+ 
++        self.assign_snap_ids(&old_nodes);
++
+         for index in updates.slice_roots {
+             self.get_spatial_node_mut(index).is_slice_root = true;
+         }
+@@ -807,6 +947,101 @@
+         });
+     }
+ 
++    /// Give every node a `snap_id`. An id is reused only when one old node and
++    /// one new node share a match key. Sibling order is not a match: handing
++    /// the previous node's pixel to whichever node now sits at that index would
++    /// stick a neighbor inside the 0.05 band. Ambiguous nodes all get fresh
++    /// ids, so each rounds on its own instead of sharing a pixel.
++    ///
++    /// Scrolls match globally on `ExternalScrollId`. Every other node matches
++    /// on its parent's snap id plus a layout key that does not include the
++    /// offset being snapped. Parents have lower indices than their children, so
++    /// the parent's id is already assigned. A parent that itself got a fresh id
++    /// makes its children miss, which is the right outcome.
++    fn assign_snap_ids(&mut self, old_nodes: &[SpatialNode]) {
++        let mut old_scrolls: FastHashMap<ExternalScrollId, SnapIdChoice> = FastHashMap::default();
++        let mut old_keyed: FastHashMap<(u64, NodeSnapKey), SnapIdChoice> = FastHashMap::default();
++        let mut next = 1u64;
++        for node in old_nodes {
++            if node.snap_id >= next {
++                next = node.snap_id.wrapping_add(1);
++                if next == 0 {
++                    next = 1;
++                }
++            }
++            match node.node_type {
++                SpatialNodeType::ScrollFrame(ref info) => {
++                    note_snap_id(&mut old_scrolls, info.external_id, node.snap_id);
++                }
++                _ => {
++                    let parent_snap = match node.parent {
++                        Some(parent) => old_nodes[parent.0 as usize].snap_id,
++                        None => 0,
++                    };
++                    if let Some(key) = node_snap_key(node) {
++                        note_snap_id(&mut old_keyed, (parent_snap, key), node.snap_id);
++                    }
++                }
++            }
++        }
++
++        let mut new_scrolls: FastHashMap<ExternalScrollId, SnapKeyCount> = FastHashMap::default();
++        let mut new_keyed: FastHashMap<(Option<u32>, NodeSnapKey), SnapKeyCount> =
++            FastHashMap::default();
++        for node in &self.spatial_nodes {
++            match node.node_type {
++                SpatialNodeType::ScrollFrame(ref info) => {
++                    note_snap_count(&mut new_scrolls, info.external_id);
++                }
++                _ => {
++                    let parent_index = node.parent.map(|parent| parent.0);
++                    if let Some(key) = node_snap_key(node) {
++                        note_snap_count(&mut new_keyed, (parent_index, key));
++                    }
++                }
++            }
++        }
++
++        for index in 0..self.spatial_nodes.len() {
++            let reused = {
++                let node = &self.spatial_nodes[index];
++                let scroll_id = match node.node_type {
++                    SpatialNodeType::ScrollFrame(ref info) => Some(info.external_id),
++                    _ => None,
++                };
++                let key = node_snap_key(node);
++                let parent = node.parent;
++                if let Some(id) = scroll_id {
++                    let new_is_unique = matches!(new_scrolls.get(&id), Some(&SnapKeyCount::One));
++                    reusable_snap_id(old_scrolls.get(&id), new_is_unique)
++                } else if let Some(key) = key {
++                    let parent_snap = match parent {
++                        Some(parent) => self.spatial_nodes[parent.0 as usize].snap_id,
++                        None => 0,
++                    };
++                    let parent_index = parent.map(|parent| parent.0);
++                    let new_is_unique =
++                        matches!(new_keyed.get(&(parent_index, key)), Some(&SnapKeyCount::One));
++                    reusable_snap_id(old_keyed.get(&(parent_snap, key)), new_is_unique)
++                } else {
++                    None
++                }
++            };
++            self.spatial_nodes[index].snap_id = match reused {
++                Some(id) => id,
++                None => {
++                    let id = next;
++                    next = next.wrapping_add(1);
++                    if next == 0 {
++                        next = 1;
++                    }
++                    id
++                }
++            };
++            debug_assert_ne!(self.spatial_nodes[index].snap_id, 0);
++        }
++    }
++
+     pub fn get_last_sampled_scroll_offsets(
+         &self,
+     ) -> FastHashMap<ExternalScrollId, Vec<SampledScrollOffset>> {
+--- a/gfx/wr/webrender/src/picture.rs
++++ b/gfx/wr/webrender/src/picture.rs
+@@ -107,8 +107,7 @@
+ use api::ImageBufferKind;
+ use crate::clip::{ClipChainInstance, ClipDataStore, ClipNodeId, ClipNodeFlags};
+ use crate::spatial_node::{
+-    bucket_coord, round_device_pixel, round_device_rect, snap_device_edge, SnapSlotKey,
+-    SNAP_TAG_RELATIVE,
++    round_device_pixel, round_device_rect, snap_device_edge, SnapSlotKey, SNAP_TAG_RELATIVE,
+ };
+ use crate::spatial_tree::{SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace};
+ use crate::composite::{tile_kind, CompositeTileSurface, NativeTileId};
+@@ -1662,33 +1661,28 @@
+     // Compositors expect things to be aligned on device pixels. Logic at a higher
+     // level ensures that is true, but floating point inaccuracy can sometimes
+     // result in small differences, so remove them here. A value within 0.05px of
+-    // the rounding boundary keeps the pixel from the previous frame. Children of
+-    // one scroll share a snap group and do not share an offset, so the slot is
+-    // per child, but not by spatial-node index. That index is wiped on every
+-    // scene build, and a live page rebuilds often enough that the next frame
+-    // stateless-rounds and a slice near n+0.5 steps by a pixel. The anchor is
+-    // the node's layout identity plus the floor of this device offset.
++    // the rounding boundary keeps the pixel from the previous frame. The slot is
++    // this node's snap id, not a layout origin: nodes that share an origin were
++    // writing one slot, and the title and the comments stepped with the video.
++    // The id is copied out before `snap_device_edge`, which borrows the snap map.
+     let offset = scale_offset.offset;
+-    let (group, stick, anchor_x, anchor_y) = {
++    let (group, stick, snap_id) = {
+         let child = spatial_tree.get_spatial_node(child_spatial_node_index);
+         let (group, stick) = child.device_snap_params();
+-        (
+-            group,
+-            stick,
+-            child.relative_snap_anchor(bucket_coord(offset.x), 0),
+-            child.relative_snap_anchor(bucket_coord(offset.y), 1),
+-        )
++        (group, stick, child.snap_id)
+     };
++    let id_lo = snap_id as i32;
++    let id_hi = (snap_id >> 32) as i32;
+     scale_offset.offset = Vector2D::new(
+         snap_device_edge(
+             offset.x,
+             SnapSlotKey {
+                 group,
+                 tag: SNAP_TAG_RELATIVE,
+-                a: anchor_x.0,
+-                b: anchor_x.1,
+-                c: anchor_x.2,
+-                d: anchor_x.3,
++                a: id_lo,
++                b: id_hi,
++                c: 0,
++                d: 0,
+             },
+             stick,
+         ),
+@@ -1697,10 +1691,10 @@
+             SnapSlotKey {
+                 group,
+                 tag: SNAP_TAG_RELATIVE,
+-                a: anchor_y.0,
+-                b: anchor_y.1,
+-                c: anchor_y.2,
+-                d: anchor_y.3,
++                a: id_lo,
++                b: id_hi,
++                c: 1,
++                d: 0,
+             },
+             stick,
+         ),

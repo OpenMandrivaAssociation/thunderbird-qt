@@ -1,0 +1,1099 @@
+From ecd8bb01f5ad2eb0c842cc9278b121ff248792d3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Sun, 12 Jul 2026 18:23:35 +0200
+Subject: [PATCH] Bug 2054387 - media: enable VAAPI/DMABuf and WebRTC paths for
+ Qt. r?#media-playback-reviewers,#webrtc-reviewers
+
+Extend FFmpeg VAAPI, desktop capture, and related Linux media plumbing
+so they build and run with MOZ_WIDGET_QT as well as GTK.
+
+Differential Revision: https://phabricator.services.mozilla.com/D311742
+---
+ dom/ipc/ContentParent.cpp                     |   6 +-
+ dom/ipc/PContent.ipdl                         |   4 +-
+ .../platforms/ffmpeg/FFmpegDecoderModule.h    |  11 +-
+ .../platforms/ffmpeg/FFmpegEncoderModule.cpp  |   8 +-
+ .../platforms/ffmpeg/FFmpegLibWrapper.cpp     |   6 +-
+ dom/media/platforms/ffmpeg/FFmpegLibWrapper.h |   6 +-
+ dom/media/platforms/ffmpeg/FFmpegLibs.h       |   2 +-
+ .../platforms/ffmpeg/FFmpegVideoDecoder.cpp   |  37 +++---
+ .../platforms/ffmpeg/FFmpegVideoDecoder.h     |   4 +-
+ .../ffmpeg/FFmpegVulkanVideoDecoder.cpp       |   3 +-
+ dom/media/platforms/ffmpeg/VALibWrapper.h     |   4 +-
+ dom/media/platforms/ffmpeg/moz.build          |   2 +-
+ dom/media/systemservices/moz.build            |  11 +-
+ .../video_engine/desktop_capture_impl.cc      |  27 ++++-
+ .../video_engine/video_capture_factory.cc     | 109 ++++++++++++------
+ dom/media/webrtc/MediaEngineWebRTC.cpp        |  12 +-
+ dom/media/webrtc/moz.build                    |   2 +-
+ dom/webgpu/SharedTexture.cpp                  |   4 +-
+ dom/webgpu/ipc/WebGPUParent.cpp               |   7 +-
+ dom/webgpu/moz.build                          |   6 +-
+ layout/base/nsLayoutUtils.cpp                 |   2 +-
+ layout/style/nsMediaFeatures.cpp              |   2 +-
+ .../desktop_capture_gn/moz.build              |   2 +
+ .../linux/wayland/base_capturer_pipewire.cc   |   6 +-
+ .../linux/wayland/egl_dmabuf.cc               |  38 ++++--
+ .../mouse_cursor_monitor_linux.cc             |   5 +-
+ .../modules/portal/portal_gn/moz.build        |   2 +
+ .../video_capture_internal_impl_gn/moz.build  |   2 +
+ third_party/pipewire/libpipewire/moz.build    |   2 +
+ .../geolocation/GeolocationService.cpp        |  36 +++++-
+ toolkit/components/geolocation/moz.build      |   7 ++
+ 31 files changed, 264 insertions(+), 111 deletions(-)
+
+diff --git a/dom/ipc/ContentParent.cpp b/dom/ipc/ContentParent.cpp
+index 0ca8f0330ec2..a291da6c95f0 100644
+--- a/dom/ipc/ContentParent.cpp
++++ b/dom/ipc/ContentParent.cpp
+@@ -252,7 +252,7 @@
+ #include "nsIWebBrowserChrome.h"
+ #include "nsIXULRuntime.h"
+ #include "nsPIDNSService.h"
+-#if defined(MOZ_WIDGET_GTK) || defined(XP_WIN)
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT) || defined(XP_WIN)
+ #  include "nsIconChannel.h"
+ #endif
+ #include "XPCSelfHostedShmem.h"
+@@ -8108,7 +8108,7 @@ IPCResult ContentParent::RecvGetSystemIcon(nsIURI* aURI,
+     return IPC_OK();
+   }
+ 
+-#if defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   Maybe<ByteBuf> bytebuf = Some(ByteBuf{});
+   nsresult rv = nsIconChannel::GetIcon(aURI, bytebuf.ptr());
+   if (NS_WARN_IF(NS_FAILED(rv))) {
+@@ -8130,7 +8130,7 @@ IPCResult ContentParent::RecvGetSystemIcon(nsIURI* aURI,
+   return IPC_OK();
+ #else
+   MOZ_CRASH(
+-      "This message is currently implemented only on GTK and Windows "
++      "This message is currently implemented only on GTK, Qt, and Windows "
+       "platforms");
+ #endif
+ }
+diff --git a/dom/ipc/PContent.ipdl b/dom/ipc/PContent.ipdl
+index f9200e003dd2..06be8166626b 100644
+--- a/dom/ipc/PContent.ipdl
++++ b/dom/ipc/PContent.ipdl
+@@ -240,7 +240,7 @@ struct SystemFontListEntry {
+ };
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ struct SystemFontOptions {
+     int32_t antialias; // cairo_antialias_t
+     int32_t subpixelOrder; // cairo_subpixel_order_t
+@@ -251,7 +251,7 @@ struct SystemFontOptions {
+ 
+ struct SystemFontList {
+     SystemFontListEntry[] entries;
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     SystemFontOptions options;
+ #endif
+ };
+diff --git a/dom/media/platforms/ffmpeg/FFmpegDecoderModule.h b/dom/media/platforms/ffmpeg/FFmpegDecoderModule.h
+index 215277b871bb..fc2eefdee124 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegDecoderModule.h
++++ b/dom/media/platforms/ffmpeg/FFmpegDecoderModule.h
+@@ -35,7 +35,7 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
+ #endif
+   }
+   static void Init(const FFmpegLibWrapper* aLib) {
+-#if (defined(XP_WIN) || defined(MOZ_WIDGET_GTK) || \
++#if (defined(XP_WIN) || (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)) || \
+      defined(MOZ_WIDGET_ANDROID)) &&               \
+     defined(MOZ_USE_HWDECODE) && !defined(MOZ_FFVPX_AUDIOONLY)
+ #  ifdef XP_WIN
+@@ -61,10 +61,11 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
+ #  ifdef XP_WIN
+         AV_HWDEVICE_TYPE_D3D11VA,
+ #  endif
+-#  ifdef MOZ_WIDGET_GTK
++#  if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #    ifdef MOZ_USE_HWDECODE_VULKAN
+         AV_HWDEVICE_TYPE_VULKAN,
+ #    endif
++
+         AV_HWDEVICE_TYPE_VAAPI,
+         AV_HWDEVICE_TYPE_NONE,  // Placeholder for V4L2.
+ #  endif
+@@ -88,12 +89,12 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
+ #  if LIBAVCODEC_VERSION_MAJOR >= 55
+         {AV_CODEC_ID_VP9, gfx::gfxVars::UseVP9HwDecode()},
+ #  endif
+-#  if (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID)) && \
++#  if ((defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)) || defined(MOZ_WIDGET_ANDROID)) && \
+       LIBAVCODEC_VERSION_MAJOR >= 54
+         {AV_CODEC_ID_VP8, gfx::gfxVars::UseVP8HwDecode()},
+ #  endif
+ 
+-#  if defined(MOZ_WIDGET_GTK) && !defined(FFVPX_VERSION)
++#  if (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)) && !defined(FFVPX_VERSION)
+     // These proprietary video codecs can only be decoded via hardware by using
+     // the system ffmpeg, not supported by ffvpx.
+ #    if LIBAVCODEC_VERSION_MAJOR >= 55
+@@ -142,7 +143,7 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
+                     AVCodecToString(entry.mId));
+       }
+     }
+-#endif  // (XP_WIN || MOZ_WIDGET_GTK || MOZ_WIDGET_ANDROID) && MOZ_USE_HWDECODE
++#endif  // (XP_WIN || MOZ_WIDGET_GTK || MOZ_WIDGET_QT || MOZ_WIDGET_ANDROID) && MOZ_USE_HWDECODE
+         // && !MOZ_FFVPX_AUDIOONLY
+   }
+ 
+diff --git a/dom/media/platforms/ffmpeg/FFmpegEncoderModule.cpp b/dom/media/platforms/ffmpeg/FFmpegEncoderModule.cpp
+index 2ddb16f59b72..f91296576077 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegEncoderModule.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegEncoderModule.cpp
+@@ -28,7 +28,7 @@ namespace mozilla {
+ 
+ template <int V>
+ /* static */ void FFmpegEncoderModule<V>::Init(const FFmpegLibWrapper* aLib) {
+-#if (defined(XP_WIN) || defined(MOZ_WIDGET_GTK) ||                \
++#if (defined(XP_WIN) || (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)) ||                \
+      defined(MOZ_WIDGET_ANDROID)) &&                              \
+     defined(MOZ_USE_HWDECODE) && !defined(MOZ_FFVPX_AUDIOONLY) && \
+     LIBAVCODEC_VERSION_MAJOR >= 58
+@@ -64,11 +64,11 @@ template <int V>
+       {AV_CODEC_ID_AV1, gfx::gfxVars::UseAV1HwEncode()},
+ #  endif
+       {AV_CODEC_ID_VP9, gfx::gfxVars::UseVP9HwEncode()},
+-#  if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID)
++#  if (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)) || defined(MOZ_WIDGET_ANDROID)
+       {AV_CODEC_ID_VP8, gfx::gfxVars::UseVP8HwEncode()},
+ #  endif
+ 
+-#  if defined(MOZ_WIDGET_GTK) && !defined(FFVPX_VERSION)
++#  if (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)) && !defined(FFVPX_VERSION)
+       // These proprietary video codecs can only be encoded via hardware by
+       // using the system ffmpeg, not supported by ffvpx.
+       {AV_CODEC_ID_HEVC, gfx::gfxVars::UseHEVCHwEncode()},
+@@ -105,7 +105,7 @@ template <int V>
+     MOZ_LOG_FMT(sPEMLog, LogLevel::Debug, "Support {} for hw encoding",
+                 AVCodecToString(entry.mId));
+   }
+-#endif  // (XP_WIN || MOZ_WIDGET_GTK || MOZ_WIDGET_ANDROID) && MOZ_USE_HWDECODE
++#endif  // (XP_WIN || MOZ_WIDGET_GTK || MOZ_WIDGET_QT || MOZ_WIDGET_ANDROID) && MOZ_USE_HWDECODE
+         // && !MOZ_FFVPX_AUDIOONLY && LIBAVCODEC_VERSION_MAJOR >= 58
+ }  // namespace mozilla
+ 
+diff --git a/dom/media/platforms/ffmpeg/FFmpegLibWrapper.cpp b/dom/media/platforms/ffmpeg/FFmpegLibWrapper.cpp
+index ee24d18570d1..cfb13d1084cb 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegLibWrapper.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegLibWrapper.cpp
+@@ -11,7 +11,7 @@
+ #endif
+ #include "PlatformDecoderModule.h"
+ #include "prlink.h"
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  include "VALibWrapper.h"
+ #  include "mozilla/gfx/gfxVars.h"
+ #  include "mozilla/widget/DMABufDevice.h"
+@@ -345,7 +345,7 @@ FFmpegLibWrapper::LinkResult FFmpegLibWrapper::Link() {
+                         AV_FUNC_58 | AV_FUNC_59 | AV_FUNC_60 | AV_FUNC_61 |
+                             AV_FUNC_62 | AV_FUNC_63)
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   AV_FUNC_OPTION_SILENT(av_hwdevice_hwconfig_alloc,
+                         AV_FUNC_AVUTIL_58 | AV_FUNC_AVUTIL_59 |
+                             AV_FUNC_AVUTIL_60 | AV_FUNC_AVUTIL_61 |
+@@ -491,7 +491,7 @@ void FFmpegLibWrapper::UpdateLogLevel() {
+   }
+ }
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ bool FFmpegLibWrapper::IsVAAPIAvailable() const {
+ #  define VA_FUNC_LOADED(func) ((func) != nullptr)
+   return VA_FUNC_LOADED(avcodec_get_hw_config) &&
+diff --git a/dom/media/platforms/ffmpeg/FFmpegLibWrapper.h b/dom/media/platforms/ffmpeg/FFmpegLibWrapper.h
+index 2e16beb6834b..12ab942ae153 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegLibWrapper.h
++++ b/dom/media/platforms/ffmpeg/FFmpegLibWrapper.h
+@@ -28,7 +28,7 @@ struct AVCodecParserContext;
+ struct PRLibrary;
+ struct AVChannelLayout;
+ struct AVCodecHWConfig;
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ struct AVVAAPIHWConfig;
+ struct AVHWFramesConstraints;
+ #endif
+@@ -63,7 +63,7 @@ struct MOZ_ONLY_USED_TO_AVOID_STATIC_CONSTRUCTORS FFmpegLibWrapper {
+   // Reset the wrapper and unlink all attached libraries.
+   void Unlink();
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // Check if libva and libva-drm are available and we can use HW decode.
+   bool IsVAAPIAvailable() const;
+ #endif
+@@ -204,7 +204,7 @@ struct MOZ_ONLY_USED_TO_AVOID_STATIC_CONSTRUCTORS FFmpegLibWrapper {
+   AVBufferRef* (*av_buffer_ref)(AVBufferRef* buf);
+   void (*av_buffer_unref)(AVBufferRef** buf);
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   AVVAAPIHWConfig* (*av_hwdevice_hwconfig_alloc)(AVBufferRef* device_ctx);
+   AVHWFramesConstraints* (*av_hwdevice_get_hwframe_constraints)(
+       AVBufferRef* ref, const void* hwconfig);
+diff --git a/dom/media/platforms/ffmpeg/FFmpegLibs.h b/dom/media/platforms/ffmpeg/FFmpegLibs.h
+index e1e75c891f6c..5351f92ab759 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegLibs.h
++++ b/dom/media/platforms/ffmpeg/FFmpegLibs.h
+@@ -12,7 +12,7 @@ extern "C" {
+ #include "libavcodec/avcodec.h"
+ #include "libavutil/avutil.h"
+ #include "libavutil/mem.h"
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ #  include "libavutil/hwcontext_drm.h"
+ #  include "libavutil/hwcontext_vaapi.h"
+ #  ifdef MOZ_USE_HWDECODE_VULKAN
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+index ddbf11e23f95..126d96733c44 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp
+@@ -48,7 +48,7 @@
+ #  include "H264.h"
+ #  include "H265.h"
+ #endif
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ #  ifdef MOZ_USE_HWDECODE_VULKAN
+ // DMABufDevice defines its own version of this which collides with the
+ // official version in drm_fourcc.h
+@@ -61,6 +61,7 @@
+ #    endif
+ #  endif
+ 
++
+ #  include "FFmpegVideoFramePool.h"
+ #  include "mozilla/layers/DMABUFSurfaceImage.h"
+ #  include "va/va.h"
+@@ -124,7 +125,7 @@
+ #  include "mozilla/MediaDrmRemoteCDMParent.h"
+ #endif
+ 
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ // Forward declare from va.h
+ typedef int VAStatus;
+ #  define VA_EXPORT_SURFACE_READ_ONLY 0x0001
+@@ -149,7 +150,7 @@ typedef mozilla::layers::BufferRecycleBin BufferRecycleBin;
+ 
+ namespace mozilla {
+ 
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ constinit nsTArray<AVCodecID>
+     FFmpegVideoDecoder<LIBAV_VER>::mAcceleratedFormats;
+ #endif
+@@ -305,7 +306,7 @@ static AVPixelFormat ChooseMediaCodecPixelFormat(
+ }
+ #endif
+ 
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ static void VAAPIDisplayReleaseCallback(struct AVHWDeviceContext* hwctx) {
+   auto displayHolder = static_cast<VADisplayHolder*>(hwctx->user_opaque);
+   displayHolder->Release();
+@@ -946,7 +947,7 @@ bool FFmpegVideoDecoder<LIBAV_VER>::ShouldDisableHWDecoding(
+   }
+ #  endif
+ 
+-#  if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID)
++#  if (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)) || defined(MOZ_WIDGET_ANDROID)
+   bool supported = false;
+   switch (mCodecID) {
+     case AV_CODEC_ID_H264:
+@@ -977,7 +978,7 @@ bool FFmpegVideoDecoder<LIBAV_VER>::ShouldDisableHWDecoding(
+   }
+ #  endif
+ 
+-#  ifdef MOZ_WIDGET_GTK
++#  if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   bool isHardwareWebRenderUsed = mImageAllocator &&
+                                  (mImageAllocator->GetCompositorBackendType() ==
+                                   layers::LayersBackend::LAYERS_WR) &&
+@@ -1289,7 +1290,7 @@ static bool IsYUV420Sampling(const AVPixelFormat& aFormat) {
+          aFormat == AV_PIX_FMT_YUV420P10LE || aFormat == AV_PIX_FMT_YUV420P12LE;
+ }
+ 
+-#  if defined(MOZ_WIDGET_GTK)
++#  if (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ bool FFmpegVideoDecoder<LIBAV_VER>::IsLinuxHDR() const {
+   if (!mInfo.mColorPrimaries || !mInfo.mTransferFunction) {
+     return false;
+@@ -1758,7 +1759,7 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
+       return MediaResult(NS_ERROR_OUT_OF_MEMORY, __func__);
+     }
+ 
+-#  if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#  if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+     // Release unused VA-API surfaces before avcodec_receive_frame() as
+     // ffmpeg recycles VASurface for HW decoding.
+     if (mVideoFramePool) {
+@@ -1804,7 +1805,7 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
+     int64_t timecode = -1;
+ #  ifdef MOZ_USE_HWDECODE
+     if (IsHardwareAccelerated()) {
+-#    ifdef MOZ_WIDGET_GTK
++#    if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+       mDecodeStats.UpdateDecodeTimes(duration);
+       if (mDecodeStats.IsDecodingSlow() &&
+           !StaticPrefs::media_ffmpeg_disable_software_fallback()) {
+@@ -2084,7 +2085,7 @@ gfx::SurfaceFormat FFmpegVideoDecoder<LIBAV_VER>::GetSurfaceFormat() const {
+   }
+ }
+ 
+-#if defined(MOZ_WIDGET_GTK) && defined(MOZ_USE_HWDECODE)
++#if (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)) && defined(MOZ_USE_HWDECODE)
+ // Convert AVChromaLocation to
+ // wp_color_representation_surface_v1_chroma_location
+ static uint32_t AVChromaLocationToWPChromaLocation(uint32_t aAVChromaLocation) {
+@@ -2203,7 +2204,7 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::CreateImage(
+   return NS_OK;
+ }
+ 
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ bool FFmpegVideoDecoder<LIBAV_VER>::GetVAAPISurfaceDescriptor(
+     VADRMPRIMESurfaceDescriptor* aVaDesc) {
+   VASurfaceID surface_id = (VASurfaceID)(uintptr_t)mFrame->data[3];
+@@ -2566,7 +2567,7 @@ FFmpegVideoDecoder<LIBAV_VER>::ProcessFlush() {
+ #ifdef MOZ_FFMPEG_USE_DURATION_MAP
+   mDurationMap.Clear();
+ #endif
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+   if (mVideoFramePool) {
+     mVideoFramePool->FlushFFmpegFrames();
+   }
+@@ -2751,8 +2752,7 @@ void FFmpegVideoDecoder<LIBAV_VER>::ProcessShutdown() {
+     mLib->av_buffer_unref(&mMediaCodecDeviceContext);
+   }
+ #endif
+-
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+   mVideoFramePool = nullptr;
+ #endif
+   // Shutdown order for Vulkan hw decode:
+@@ -2765,7 +2765,7 @@ void FFmpegVideoDecoder<LIBAV_VER>::ProcessShutdown() {
+   // 4. VulkanDeviceHolder::Drop — always (no-op if already nullptr); last
+   //    process-wide client may vkDestroyDevice under sDeviceHolders.
+   FFmpegDataDecoder<LIBAV_VER>::ProcessShutdown();
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+   if (IsHardwareAccelerated()) {
+ #  ifdef MOZ_USE_HWDECODE_VULKAN
+     if (mVulkanDecoder.mDevice) {
+@@ -2794,8 +2794,9 @@ void FFmpegVideoDecoder<LIBAV_VER>::ProcessShutdown() {
+ 
+ bool FFmpegVideoDecoder<LIBAV_VER>::IsHardwareAccelerated(
+     nsACString& aFailureReason) const {
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+   return mUsingV4L2 || !!mVAAPIDeviceContext || !!mVulkanDeviceContext;
++
+ #elif defined(MOZ_ENABLE_D3D11VA)
+   return !!mD3D11VADeviceContext;
+ #elif defined(MOZ_WIDGET_ANDROID)
+@@ -2805,7 +2806,7 @@ bool FFmpegVideoDecoder<LIBAV_VER>::IsHardwareAccelerated(
+ #endif
+ }
+ 
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ bool FFmpegVideoDecoder<LIBAV_VER>::IsFormatAccelerated(
+     AVCodecID aCodecID) const {
+   for (const auto& format : mAcceleratedFormats) {
+@@ -3538,7 +3539,7 @@ void FFmpegVideoDecoder<LIBAV_VER>::ReleaseFramesMediaCodec() {
+ /* static */ AVCodec* FFmpegVideoDecoder<LIBAV_VER>::FindVideoHardwareAVCodec(
+     const FFmpegLibWrapper* aLib, AVCodecID aCodec,
+     AVHWDeviceType aDeviceType) {
+-#  ifdef MOZ_WIDGET_GTK
++#  if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (aDeviceType == AV_HWDEVICE_TYPE_NONE) {
+     switch (aCodec) {
+       case AV_CODEC_ID_H264:
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
+index 64a6579dc178..f366ec3f62bf 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.h
+@@ -15,7 +15,7 @@
+ #include "PerformanceRecorder.h"
+ #include "SimpleMap.h"
+ #include "nsTHashMap.h"
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ #  include "FFmpegVideoFramePool.h"
+ #  ifdef MOZ_USE_HWDECODE_VULKAN
+ #    include "VulkanDeviceHolder.h"
+@@ -276,7 +276,7 @@ class FFmpegVideoDecoder<LIBAV_VER>
+   RefPtr<layers::AndroidImageReader> mAndroidImageReader;
+ #endif
+ 
+-#if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_USE_HWDECODE) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+   bool IsLinuxHDR() const;
+   MediaResult InitVAAPIDecoder();
+   MediaResult InitV4L2Decoder();
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVulkanVideoDecoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVulkanVideoDecoder.cpp
+index c96a7f202386..4845eba62345 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVulkanVideoDecoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVulkanVideoDecoder.cpp
+@@ -10,7 +10,6 @@
+ #include "mozilla/DataMutex.h"
+ #include "mozilla/ScopeExit.h"
+ #include "nsPrintfCString.h"
+-
+ #ifdef MOZ_USE_HWDECODE_VULKAN
+ #  include <dlfcn.h>
+ #  include <errno.h>
+@@ -1105,7 +1104,7 @@ bool FFmpegVideoDecoder<LIBAV_VER>::FFmpegVulkanVideoDecoder::
+     SelectVulkanDecoderPhysicalDevice(const StaticMutexAutoLock& aProofOfLock,
+                                       const nsCString& aRendererNode) {
+   uint32_t rendererDrmMajor = 0, rendererDrmMinor = 0;
+-#  if defined(MOZ_WIDGET_GTK)
++#  if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (!aRendererNode.IsEmpty()) {
+     struct stat st = {};
+     if (stat(aRendererNode.get(), &st) == 0) {
+diff --git a/dom/media/platforms/ffmpeg/VALibWrapper.h b/dom/media/platforms/ffmpeg/VALibWrapper.h
+index 5c34ded4d6d5..d8b6bc93d8cb 100644
+--- a/dom/media/platforms/ffmpeg/VALibWrapper.h
++++ b/dom/media/platforms/ffmpeg/VALibWrapper.h
+@@ -12,7 +12,7 @@
+ 
+ struct PRLibrary;
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ 
+ // Forward declare from va.h
+ typedef void* VADisplay;
+@@ -81,6 +81,6 @@ class VADisplayHolder final
+ };
+ 
+ }  // namespace mozilla
+-#endif  // MOZ_WIDGET_GTK
++#endif  // MOZ_WIDGET_GTK || MOZ_WIDGET_QT
+ 
+ #endif  // DOM_MEDIA_PLATFORMS_FFMPEG_VALIBWRAPPER_H_
+diff --git a/dom/media/platforms/ffmpeg/moz.build b/dom/media/platforms/ffmpeg/moz.build
+index b8fbe7f4a35c..5509d3471eb2 100644
+--- a/dom/media/platforms/ffmpeg/moz.build
++++ b/dom/media/platforms/ffmpeg/moz.build
+@@ -21,7 +21,7 @@ DIRS += [
+ 
+ UNIFIED_SOURCES += ["FFmpegRuntimeLinker.cpp"]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "qt"):
+     include("/ipc/chromium/chromium-config.mozbuild")
+     UNIFIED_SOURCES += ["VALibWrapper.cpp"]
+     SOURCE_HEADERS += [
+diff --git a/dom/media/systemservices/moz.build b/dom/media/systemservices/moz.build
+index f2c558282ec2..606b80ef83c3 100644
+--- a/dom/media/systemservices/moz.build
++++ b/dom/media/systemservices/moz.build
+@@ -71,7 +71,16 @@ if CONFIG["MOZ_WEBRTC"]:
+         UNIFIED_SOURCES += [
+             "video_engine/placeholder_device_info.cc",
+         ]
+-        CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++        if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++            CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++        elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++            # Camera presence via QtDBus; GLib still needed to pump the
++            # third-party libwebrtc portal (GIO) main context.
++            CXXFLAGS += CONFIG["MOZ_QT6_CFLAGS"]
++            if CONFIG["GLIB_CFLAGS"]:
++                CXXFLAGS += CONFIG["GLIB_CFLAGS"]
++            # Qt headers conflict with -fvisibility=hidden wrappers.
++            NoVisibilityFlags()
+ 
+ if CONFIG["OS_TARGET"] == "Android":
+     DEFINES["WEBRTC_ANDROID"] = True
+diff --git a/dom/media/systemservices/video_engine/desktop_capture_impl.cc b/dom/media/systemservices/video_engine/desktop_capture_impl.cc
+index e7d5054a7895..6bb452338159 100644
+--- a/dom/media/systemservices/video_engine/desktop_capture_impl.cc
++++ b/dom/media/systemservices/video_engine/desktop_capture_impl.cc
+@@ -38,6 +38,10 @@
+ #  include "modules/desktop_capture/mac/screen_capturer_sck.h"
+ #endif
+ 
++#if defined(WEBRTC_USE_PIPEWIRE)
++#  include <glib.h>
++#endif
++
+ using mozilla::NewRunnableMethod;
+ using mozilla::TabCapturerWebrtc;
+ using mozilla::TimeDuration;
+@@ -105,9 +109,11 @@ static DesktopCaptureOptions CreateDesktopCaptureOptions() {
+ #endif
+ 
+ #if defined(WEBRTC_USE_PIPEWIRE)
++  // Portal + PipeWire works on Wayland and X11 when a session portal backend
++  // is present (e.g. xdg-desktop-portal-kde / -gnome). X11 capturers remain
++  // the factory fallback when allow_pipewire is false or PW is unavailable.
+   options.set_allow_pipewire(
+-      mozilla::StaticPrefs::media_webrtc_capture_allow_pipewire() &&
+-      webrtc::DesktopCapturer::IsRunningUnderWayland());
++      mozilla::StaticPrefs::media_webrtc_capture_allow_pipewire());
+ #endif
+ 
+   return options;
+@@ -528,7 +534,15 @@ void DesktopCaptureImpl::InitOnThread(
+   mCapturer = std::move(aCapturer);
+ 
+   // We need to call Start on the same thread we call CaptureFrame on.
++  // For PipeWire this opens the xdg-desktop-portal ScreenCast dialog (async
++  // GDBus). Pump GLib so the portal can make progress without waiting for
++  // the UI thread's event loop alone.
+   mCapturer->Start(this);
++#if defined(WEBRTC_USE_PIPEWIRE)
++  while (g_main_context_pending(nullptr)) {
++    g_main_context_iteration(nullptr, FALSE);
++  }
++#endif
+ 
+   mCaptureTimer = NS_NewTimer();
+   mRequestedCaptureInterval = mozilla::Some(
+@@ -565,6 +579,15 @@ void DesktopCaptureImpl::ShutdownOnThread() {
+ void DesktopCaptureImpl::CaptureFrameOnThread() {
+   RTC_DCHECK_RUN_ON(&mCaptureThreadChecker);
+ 
++#if defined(WEBRTC_USE_PIPEWIRE)
++  // Portal / GDBus responses attach to the default GMainContext; keep them
++  // moving while we poll frames (important on Qt where the UI loop may not
++  // share GLib integration as tightly as GTK).
++  while (g_main_context_pending(nullptr)) {
++    g_main_context_iteration(nullptr, FALSE);
++  }
++#endif
++
+   auto start = mozilla::TimeStamp::Now();
+   mCapturer->CaptureFrame();
+ 
+diff --git a/dom/media/systemservices/video_engine/video_capture_factory.cc b/dom/media/systemservices/video_engine/video_capture_factory.cc
+index f6a0ee670715..5800a5d019eb 100644
+--- a/dom/media/systemservices/video_engine/video_capture_factory.cc
++++ b/dom/media/systemservices/video_engine/video_capture_factory.cc
+@@ -15,10 +15,20 @@
+ #  include "video_engine/placeholder_device_info.h"
+ #endif
+ 
+-#if defined(WEBRTC_USE_PIPEWIRE) && defined(MOZ_ENABLE_DBUS)
++#if defined(WEBRTC_USE_PIPEWIRE) && defined(MOZ_ENABLE_DBUS) && \
++    defined(MOZ_WIDGET_GTK)
+ #  include "mozilla/widget/AsyncDBus.h"
+ #endif
+ 
++#if defined(WEBRTC_USE_PIPEWIRE) && defined(MOZ_ENABLE_DBUS) && \
++    defined(MOZ_WIDGET_QT)
++#  pragma GCC visibility push(default)
++#  include <QtDBus/QDBusConnection>
++#  include <QtDBus/QDBusMessage>
++#  include <QtDBus/QDBusVariant>
++#  pragma GCC visibility pop
++#endif
++
+ #include <memory>
+ 
+ namespace mozilla {
+@@ -168,45 +178,76 @@ auto VideoCaptureFactory::InitCameraBackend()
+ 
+ auto VideoCaptureFactory::HasCameraDevice()
+     -> RefPtr<VideoCaptureFactory::HasCameraDevicePromise> {
+-#if defined(WEBRTC_USE_PIPEWIRE) && defined(MOZ_ENABLE_DBUS)
+-  if (mVideoCaptureOptions && mVideoCaptureOptions->allow_pipewire()) {
+-    return widget::CreateDBusProxyForBus(
+-               G_BUS_TYPE_SESSION, G_DBUS_PROXY_FLAGS_NONE,
+-               /* aInterfaceInfo = */ nullptr, "org.freedesktop.portal.Desktop",
+-               "/org/freedesktop/portal/desktop",
+-               "org.freedesktop.portal.Camera")
+-        ->Then(
+-            GetCurrentSerialEventTarget(), __func__,
+-            [](RefPtr<GDBusProxy>&& aProxy) {
+-              GVariant* variant =
+-                  g_dbus_proxy_get_cached_property(aProxy, "IsCameraPresent");
+-              if (!variant) {
+-                return HasCameraDevicePromise::CreateAndReject(
+-                    NS_ERROR_NO_INTERFACE,
+-                    "VideoCaptureFactory::HasCameraDevice Reject");
+-              }
+-
+-              if (!g_variant_is_of_type(variant, G_VARIANT_TYPE_BOOLEAN)) {
+-                return HasCameraDevicePromise::CreateAndReject(
+-                    NS_ERROR_UNEXPECTED,
+-                    "VideoCaptureFactory::HasCameraDevice Reject");
+-              }
++  if (!mVideoCaptureOptions || !mVideoCaptureOptions->allow_pipewire()) {
++    return HasCameraDevicePromise::CreateAndReject(
++        NS_ERROR_NOT_IMPLEMENTED,
++        "VideoCaptureFactory::HasCameraDevice Reject");
++  }
+ 
+-              const bool hasCamera = g_variant_get_boolean(variant);
+-              g_variant_unref(variant);
+-              return HasCameraDevicePromise::CreateAndResolve(
+-                  hasCamera ? Available : NotAvailable,
+-                  "VideoCaptureFactory::HasCameraDevice Resolve");
+-            },
+-            [](GUniquePtr<GError>&& aError) {
++#if defined(WEBRTC_USE_PIPEWIRE) && defined(MOZ_ENABLE_DBUS) && \
++    defined(MOZ_WIDGET_QT)
++  // QtDBus — no GIO.
++  QDBusMessage msg = QDBusMessage::createMethodCall(
++      QStringLiteral("org.freedesktop.portal.Desktop"),
++      QStringLiteral("/org/freedesktop/portal/desktop"),
++      QStringLiteral("org.freedesktop.DBus.Properties"),
++      QStringLiteral("Get"));
++  msg << QStringLiteral("org.freedesktop.portal.Camera")
++      << QStringLiteral("IsCameraPresent");
++  const QDBusMessage reply =
++      QDBusConnection::sessionBus().call(msg, QDBus::Block, 2000);
++  if (reply.type() != QDBusMessage::ReplyMessage ||
++      reply.arguments().isEmpty()) {
++    return HasCameraDevicePromise::CreateAndReject(
++        NS_ERROR_NO_INTERFACE, "VideoCaptureFactory::HasCameraDevice Reject");
++  }
++  QVariant value = reply.arguments().at(0);
++  if (value.userType() == qMetaTypeId<QDBusVariant>()) {
++    value = value.value<QDBusVariant>().variant();
++  }
++  const bool hasCamera = value.toBool();
++  return HasCameraDevicePromise::CreateAndResolve(
++      hasCamera ? Available : NotAvailable,
++      "VideoCaptureFactory::HasCameraDevice Resolve");
++#elif defined(WEBRTC_USE_PIPEWIRE) && defined(MOZ_ENABLE_DBUS) && \
++    defined(MOZ_WIDGET_GTK)
++  return widget::CreateDBusProxyForBus(
++             G_BUS_TYPE_SESSION, G_DBUS_PROXY_FLAGS_NONE,
++             /* aInterfaceInfo = */ nullptr, "org.freedesktop.portal.Desktop",
++             "/org/freedesktop/portal/desktop",
++             "org.freedesktop.portal.Camera")
++      ->Then(
++          GetCurrentSerialEventTarget(), __func__,
++          [](RefPtr<GDBusProxy>&& aProxy) {
++            GVariant* variant =
++                g_dbus_proxy_get_cached_property(aProxy, "IsCameraPresent");
++            if (!variant) {
+               return HasCameraDevicePromise::CreateAndReject(
+                   NS_ERROR_NO_INTERFACE,
+                   "VideoCaptureFactory::HasCameraDevice Reject");
+-            });
+-  }
+-#endif
++            }
++
++            if (!g_variant_is_of_type(variant, G_VARIANT_TYPE_BOOLEAN)) {
++              return HasCameraDevicePromise::CreateAndReject(
++                  NS_ERROR_UNEXPECTED,
++                  "VideoCaptureFactory::HasCameraDevice Reject");
++            }
++
++            const bool hasCamera = g_variant_get_boolean(variant);
++            g_variant_unref(variant);
++            return HasCameraDevicePromise::CreateAndResolve(
++                hasCamera ? Available : NotAvailable,
++                "VideoCaptureFactory::HasCameraDevice Resolve");
++          },
++          [](GUniquePtr<GError>&& aError) {
++            return HasCameraDevicePromise::CreateAndReject(
++                NS_ERROR_NO_INTERFACE,
++                "VideoCaptureFactory::HasCameraDevice Reject");
++          });
++#else
+   return HasCameraDevicePromise::CreateAndReject(
+       NS_ERROR_NOT_IMPLEMENTED, "VideoCaptureFactory::HasCameraDevice Reject");
++#endif
+ }
+ 
+ auto VideoCaptureFactory::UpdateCameraAvailability()
+diff --git a/dom/media/webrtc/MediaEngineWebRTC.cpp b/dom/media/webrtc/MediaEngineWebRTC.cpp
+index d915abb45daf..0a6d983608e7 100644
+--- a/dom/media/webrtc/MediaEngineWebRTC.cpp
++++ b/dom/media/webrtc/MediaEngineWebRTC.cpp
+@@ -10,9 +10,8 @@
+ #include "MediaManager.h"
+ #include "mozilla/Logging.h"
+ 
+-// Pipewire detection support
++// PipeWire / xdg-desktop-portal ScreenCast support (GTK + Qt Linux).
+ #if defined(WEBRTC_USE_PIPEWIRE)
+-#  include "modules/desktop_capture/desktop_capturer.h"
+ #  include "mozilla/StaticPrefs_media.h"
+ #endif
+ 
+@@ -66,10 +65,13 @@ void MediaEngineWebRTC::EnumerateVideoDevices(
+                      aMediaSource == MediaSourceEnum::Screen ||
+                      aMediaSource == MediaSourceEnum::Window;
+   (void)desktopKind;  // Suppress "unused variable" on Windows and Android.
+-#if defined(WEBRTC_USE_PIPEWIRE)
++#if defined(WEBRTC_USE_PIPEWIRE) && \
++    (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
++  // OS-level portal picker (xdg-desktop-portal ScreenCast + PipeWire).
++  // Capturer creation still validates PipeWire via BaseCapturerPipeWire.
++  // Works on Wayland and X11 when a portal backend is available.
+   bool canRequestOsLevelPrompt =
+-      mozilla::StaticPrefs::media_webrtc_capture_allow_pipewire() &&
+-      webrtc::DesktopCapturer::IsRunningUnderWayland() && desktopKind;
++      mozilla::StaticPrefs::media_webrtc_capture_allow_pipewire() && desktopKind;
+ #elif defined(WEBRTC_MAC)
+   bool canRequestOsLevelPrompt =
+       mozilla::StaticPrefs::
+diff --git a/dom/media/webrtc/moz.build b/dom/media/webrtc/moz.build
+index dc450de8e11c..bcf49fe12f90 100644
+--- a/dom/media/webrtc/moz.build
++++ b/dom/media/webrtc/moz.build
+@@ -89,7 +89,7 @@ if CONFIG["MOZ_WEBRTC_SIGNALING"]:
+         "/third_party/libwebrtc",
+     ]
+ 
+-    if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++    if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "qt"):
+         DIRS += [
+             "/third_party/drm/libdrm",
+             "/third_party/libepoxy/",
+diff --git a/dom/webgpu/SharedTexture.cpp b/dom/webgpu/SharedTexture.cpp
+index b3dd05dbbd38..1b4a1b6879f8 100644
+--- a/dom/webgpu/SharedTexture.cpp
++++ b/dom/webgpu/SharedTexture.cpp
+@@ -12,7 +12,7 @@
+ #  include "mozilla/webgpu/SharedTextureD3D11.h"
+ #endif
+ 
+-#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ #  include "mozilla/webgpu/SharedTextureDMABuf.h"
+ #endif
+ 
+@@ -34,7 +34,7 @@ UniquePtr<SharedTexture> SharedTexture::Create(
+ #ifdef XP_WIN
+   texture = SharedTextureD3D11::Create(aParent, aDeviceId, aWidth, aHeight,
+                                        aFormat, aUsage);
+-#elif defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#elif defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+   texture = SharedTextureDMABuf::Create(aParent, aDeviceId, aWidth, aHeight,
+                                         aFormat, aUsage);
+ #elif defined(XP_MACOSX)
+diff --git a/dom/webgpu/ipc/WebGPUParent.cpp b/dom/webgpu/ipc/WebGPUParent.cpp
+index 746f5842f349..7bd8052780e1 100644
+--- a/dom/webgpu/ipc/WebGPUParent.cpp
++++ b/dom/webgpu/ipc/WebGPUParent.cpp
+@@ -26,7 +26,7 @@
+ #  include "mozilla/webgpu/SharedTextureD3D11.h"
+ #endif
+ 
+-#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ #  include "mozilla/webgpu/SharedTextureDMABuf.h"
+ #endif
+ 
+@@ -105,7 +105,7 @@ extern void* wgpu_server_get_shared_texture_handle(WGPUWebGPUParentPtr aParent,
+ }
+ #endif
+ 
+-#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ extern int32_t wgpu_server_get_dma_buf_fd(WGPUWebGPUParentPtr aParent,
+                                           WGPUTextureId aId) {
+   auto* parent = static_cast<WebGPUParent*>(aParent);
+@@ -148,7 +148,8 @@ extern "C" bool wgpu_server_get_linux_dmabuf_modifiers(
+ }
+ #endif
+ 
+-#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
++#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID) && \
++    (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+ extern ffi::WGPUDMABufInfo wgpu_server_get_dma_buf_info(
+     WGPUWebGPUParentPtr aParent, WGPUTextureId aId) {
+   ffi::WGPUDMABufInfo info = {};
+diff --git a/dom/webgpu/moz.build b/dom/webgpu/moz.build
+index 99afb55461b7..178745e92f0b 100644
+--- a/dom/webgpu/moz.build
++++ b/dom/webgpu/moz.build
+@@ -85,7 +85,11 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+         "SharedTextureD3D11.cpp",
+     ]
+ 
+-if CONFIG["OS_TARGET"] == "Linux":
++# SharedTextureDMABuf depends on widget/gtk DMABuf helpers.
++if CONFIG["OS_TARGET"] == "Linux" and CONFIG["MOZ_WIDGET_TOOLKIT"] in (
++    "gtk",
++    "qt",
++):
+     EXPORTS.mozilla.webgpu += [
+         "SharedTextureDMABuf.h",
+     ]
+diff --git a/layout/base/nsLayoutUtils.cpp b/layout/base/nsLayoutUtils.cpp
+index cda2d9cf38b3..e1bb508cefc8 100644
+--- a/layout/base/nsLayoutUtils.cpp
++++ b/layout/base/nsLayoutUtils.cpp
+@@ -9882,7 +9882,7 @@ static void GetSpoofedSystemFontForRFP(LookAndFeel::FontID aFontID,
+   // Keep consistency with nsLookAndFeel::NativeGetFont.
+   aName = u"Roboto"_ns;
+   aStyle.size = 12;
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // On Linux, there is not a default. For example, GNOME on Debian uses
+   // Cantarell, 14.667px. Ubuntu Mate uses the Ubuntu font, but also 14.667px.
+   // Fedora with KDE uses Noto Sans, 13.3333px, but it uses Noto Sans on
+diff --git a/layout/style/nsMediaFeatures.cpp b/layout/style/nsMediaFeatures.cpp
+index bc737614fe03..af11be332956 100644
+--- a/layout/style/nsMediaFeatures.cpp
++++ b/layout/style/nsMediaFeatures.cpp
+@@ -256,7 +256,7 @@ bool Gecko_MediaFeatures_MatchesPlatform(StylePlatform aPlatform) {
+ #elif defined(ANDROID)
+     case StylePlatform::Android:
+       return true;
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     case StylePlatform::Linux:
+       return true;
+ #elif defined(XP_MACOSX)
+diff --git a/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn/moz.build b/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn/moz.build
+index 121db015bf64..fc493b1b23d2 100644
+--- a/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn/moz.build
++++ b/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn/moz.build
+@@ -7,6 +7,8 @@
+   ### DO NOT edit it by hand.                                       ###
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++    CXXFLAGS += CONFIG["GLIB_CFLAGS"]
+ CXXFLAGS += CONFIG["MOZ_GBM_CFLAGS"]
+ if not CONFIG["MOZ_SYSTEM_GBM"]:
+     LOCAL_INCLUDES += [ "/third_party/gbm/gbm/" ]
+diff --git a/third_party/libwebrtc/modules/desktop_capture/linux/wayland/base_capturer_pipewire.cc b/third_party/libwebrtc/modules/desktop_capture/linux/wayland/base_capturer_pipewire.cc
+index 7a931869949d..04683ed0c393 100644
+--- a/third_party/libwebrtc/modules/desktop_capture/linux/wayland/base_capturer_pipewire.cc
++++ b/third_party/libwebrtc/modules/desktop_capture/linux/wayland/base_capturer_pipewire.cc
+@@ -49,8 +49,10 @@ bool BaseCapturerPipeWire::IsSupported() {
+   // InitializePipeWire should prevent us from repeatedly initializing PipeWire,
+   // but we also don't really expect support to change without the application
+   // restarting.
+-  static bool supported =
+-      DesktopCapturer::IsRunningUnderWayland() && InitializePipeWire();
++  //
++  // Available on both Wayland and X11: capture goes through
++  // xdg-desktop-portal ScreenCast + a PipeWire stream (not a Wayland protocol).
++  static bool supported = InitializePipeWire();
+   return supported;
+ }
+ 
+diff --git a/third_party/libwebrtc/modules/desktop_capture/linux/wayland/egl_dmabuf.cc b/third_party/libwebrtc/modules/desktop_capture/linux/wayland/egl_dmabuf.cc
+index a6ef57004a4f..c5fa7990776b 100644
+--- a/third_party/libwebrtc/modules/desktop_capture/linux/wayland/egl_dmabuf.cc
++++ b/third_party/libwebrtc/modules/desktop_capture/linux/wayland/egl_dmabuf.cc
+@@ -19,7 +19,7 @@
+ #include <dlfcn.h>
+ #include <fcntl.h>
+ #include <gbm.h>
+-#include <gdk/gdk.h>
++#include <glib-object.h>
+ #include <libdrm/drm_fourcc.h>
+ #include <spa/param/video/raw.h>
+ #include <sys/stat.h>
+@@ -31,6 +31,7 @@
+ #include <algorithm>
+ #include <cerrno>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <optional>
+ #include <string>
+@@ -240,24 +241,43 @@ static void CloseLibrary(void* library) {
+   }
+ }
+ 
++static gpointer GdkDisplayGetDefault() {
++  static auto sGdkDisplayGetDefault =
++      (gpointer (*)(void))dlsym(RTLD_DEFAULT, "gdk_display_get_default");
++  if (!sGdkDisplayGetDefault) {
++    return nullptr;
++  }
++  return sGdkDisplayGetDefault();
++}
++
++// Prefer GDK when linked (GTK Firefox). Fall back to session environment so
++// Qt/QPA builds (no libgdk) still get a platform EGL display for DMA-BUF.
+ static bool IsWaylandDisplay() {
+   static auto sGdkWaylandDisplayGetType =
+-    (GType (*)(void))dlsym(RTLD_DEFAULT, "gdk_wayland_display_get_type");
+-  if (!sGdkWaylandDisplayGetType) {
++      (GType (*)(void))dlsym(RTLD_DEFAULT, "gdk_wayland_display_get_type");
++  gpointer display = GdkDisplayGetDefault();
++  if (sGdkWaylandDisplayGetType && display) {
++    return G_TYPE_CHECK_INSTANCE_TYPE(display, sGdkWaylandDisplayGetType());
++  }
++  const char* xdg_session_type = getenv("XDG_SESSION_TYPE");
++  if (!xdg_session_type || strncmp(xdg_session_type, "wayland", 7) != 0) {
+     return false;
+   }
+-  return (G_TYPE_CHECK_INSTANCE_TYPE ((gdk_display_get_default()),
+-                                      sGdkWaylandDisplayGetType()));
++  return getenv("WAYLAND_DISPLAY") != nullptr;
+ }
+ 
+ static bool IsX11Display() {
+   static auto sGdkX11DisplayGetType =
+-    (GType (*)(void))dlsym(RTLD_DEFAULT, "gdk_x11_display_get_type");
+-  if (!sGdkX11DisplayGetType) {
++      (GType (*)(void))dlsym(RTLD_DEFAULT, "gdk_x11_display_get_type");
++  gpointer display = GdkDisplayGetDefault();
++  if (sGdkX11DisplayGetType && display) {
++    return G_TYPE_CHECK_INSTANCE_TYPE(display, sGdkX11DisplayGetType());
++  }
++  // Prefer Wayland when both DISPLAY and WAYLAND_DISPLAY are set (XWayland).
++  if (IsWaylandDisplay()) {
+     return false;
+   }
+-  return (G_TYPE_CHECK_INSTANCE_TYPE ((gdk_display_get_default()),
+-                                      sGdkX11DisplayGetType()));
++  return getenv("DISPLAY") != nullptr;
+ }
+ 
+ RTC_NO_SANITIZE("cfi-icall")
+diff --git a/third_party/libwebrtc/modules/desktop_capture/mouse_cursor_monitor_linux.cc b/third_party/libwebrtc/modules/desktop_capture/mouse_cursor_monitor_linux.cc
+index c6e8da6c32bf..e593801a9a49 100644
+--- a/third_party/libwebrtc/modules/desktop_capture/mouse_cursor_monitor_linux.cc
++++ b/third_party/libwebrtc/modules/desktop_capture/mouse_cursor_monitor_linux.cc
+@@ -50,8 +50,9 @@ MouseCursorMonitor* MouseCursorMonitor::CreateForScreen(
+ std::unique_ptr<MouseCursorMonitor> MouseCursorMonitor::Create(
+     const DesktopCaptureOptions& options) {
+ #if defined(WEBRTC_USE_PIPEWIRE)
+-  if (options.allow_pipewire() && DesktopCapturer::IsRunningUnderWayland() &&
+-      options.screencast_stream()) {
++  // Shared PipeWire screencast stream supplies cursor metadata on both
++  // Wayland and X11 when the portal path is active.
++  if (options.allow_pipewire() && options.screencast_stream()) {
+     return std::make_unique<MouseCursorMonitorPipeWire>(options);
+   }
+ #endif  // defined(WEBRTC_USE_PIPEWIRE)
+diff --git a/third_party/libwebrtc/modules/portal/portal_gn/moz.build b/third_party/libwebrtc/modules/portal/portal_gn/moz.build
+index 99d01cc07563..8bcf25b70624 100644
+--- a/third_party/libwebrtc/modules/portal/portal_gn/moz.build
++++ b/third_party/libwebrtc/modules/portal/portal_gn/moz.build
+@@ -7,6 +7,8 @@
+   ### DO NOT edit it by hand.                                       ###
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++    CXXFLAGS += CONFIG["GLIB_CFLAGS"]
+ CXXFLAGS += CONFIG["MOZ_GBM_CFLAGS"]
+ if not CONFIG["MOZ_SYSTEM_GBM"]:
+     LOCAL_INCLUDES += [ "/third_party/gbm/gbm/" ]
+diff --git a/third_party/libwebrtc/modules/video_capture/video_capture_internal_impl_gn/moz.build b/third_party/libwebrtc/modules/video_capture/video_capture_internal_impl_gn/moz.build
+index 3ae0e146d7e0..b362ef5da78c 100644
+--- a/third_party/libwebrtc/modules/video_capture/video_capture_internal_impl_gn/moz.build
++++ b/third_party/libwebrtc/modules/video_capture/video_capture_internal_impl_gn/moz.build
+@@ -7,6 +7,8 @@
+   ### DO NOT edit it by hand.                                       ###
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++    CXXFLAGS += CONFIG["GLIB_CFLAGS"]
+ CXXFLAGS += CONFIG["MOZ_PIPEWIRE_CFLAGS"]
+ if not CONFIG["MOZ_SYSTEM_PIPEWIRE"]:
+     LOCAL_INCLUDES += [ "/third_party/pipewire/" ]
+diff --git a/third_party/pipewire/libpipewire/moz.build b/third_party/pipewire/libpipewire/moz.build
+index 745fcdf13174..16540474035c 100644
+--- a/third_party/pipewire/libpipewire/moz.build
++++ b/third_party/pipewire/libpipewire/moz.build
+@@ -6,6 +6,8 @@
+ 
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     CXXFLAGS += CONFIG['MOZ_GTK3_CFLAGS']
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++    CXXFLAGS += CONFIG["GLIB_CFLAGS"]
+ 
+ SOURCES += ['mozgio.cpp']
+ if CONFIG["MOZ_SYSTEM_PIPEWIRE"]:
+diff --git a/toolkit/components/geolocation/GeolocationService.cpp b/toolkit/components/geolocation/GeolocationService.cpp
+index 28f8b38e2fde..a3b8df8ca8be 100644
+--- a/toolkit/components/geolocation/GeolocationService.cpp
++++ b/toolkit/components/geolocation/GeolocationService.cpp
+@@ -14,12 +14,18 @@
+ #  include "AndroidLocationProvider.h"
+ #endif
+ 
+-#ifdef MOZ_ENABLE_DBUS
++#if defined(MOZ_ENABLE_DBUS) && defined(MOZ_WIDGET_GTK)
+ #  include "GeoclueLocationProvider.h"
+ #  include "PortalLocationProvider.h"
+ #  include "mozilla/WidgetUtilsGtk.h"
+ #endif
+ 
++#if defined(MOZ_ENABLE_DBUS) && defined(MOZ_WIDGET_QT)
++#  include "GeoclueLocationProviderQt.h"
++#  include "PortalLocationProviderQt.h"
++#  include "mozilla/widget/PortalUtils.h"
++#endif
++
+ #ifdef MOZ_WIDGET_COCOA
+ #  include "CoreLocationLocationProvider.h"
+ #endif
+@@ -109,6 +115,34 @@ nsresult GeolocationService::Init(bool aIsOverride) {
+ #  endif
+ #endif
+ 
++#if defined(MOZ_WIDGET_QT) && defined(MOZ_ENABLE_DBUS)
++  if (!mProvider && widget::ShouldUsePortal(widget::PortalKind::Location)) {
++    mProvider = new widget::PortalLocationProviderQt();
++    MOZ_LOG(gGeolocationLog, LogLevel::Debug,
++            ("Selected PortalLocationProviderQt"));
++    glean::geolocation::linux_provider
++        .EnumGet(glean::geolocation::LinuxProviderLabel::ePortal)
++        .Set(true);
++  }
++
++  if (!mProvider && StaticPrefs::geo_provider_use_geoclue()) {
++    nsCOMPtr<nsIGeolocationProvider> gcProvider =
++        new widget::GeoclueLocationProviderQt();
++    MOZ_LOG(gGeolocationLog, LogLevel::Debug,
++            ("Checking GeoclueLocationProviderQt"));
++    // The Startup() method will only succeed if Geoclue is available on D-Bus.
++    if (NS_SUCCEEDED(gcProvider->Startup())) {
++      gcProvider->Shutdown();
++      mProvider = std::move(gcProvider);
++      MOZ_LOG(gGeolocationLog, LogLevel::Debug,
++              ("Selected GeoclueLocationProviderQt"));
++      glean::geolocation::linux_provider
++          .EnumGet(glean::geolocation::LinuxProviderLabel::eGeoclue)
++          .Set(true);
++    }
++  }
++#endif
++
+ #ifdef MOZ_WIDGET_COCOA
+   if (Preferences::GetBool("geo.provider.use_corelocation", true)) {
+     mProvider = new CoreLocationLocationProvider();
+diff --git a/toolkit/components/geolocation/moz.build b/toolkit/components/geolocation/moz.build
+index b75eb473a9cc..0abaa9aa342e 100644
+--- a/toolkit/components/geolocation/moz.build
++++ b/toolkit/components/geolocation/moz.build
+@@ -39,3 +39,10 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     if CONFIG["MOZ_ENABLE_DBUS"]:
+         LOCAL_INCLUDES += ["/dom/system/linux"]
+         CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++    if CONFIG["MOZ_ENABLE_DBUS"]:
++        LOCAL_INCLUDES += [
++            "/dom/geolocation",
++            "/widget/qt",
++        ]
++        CXXFLAGS += CONFIG["MOZ_QT6_CFLAGS"]
+-- 
+2.56.1
+

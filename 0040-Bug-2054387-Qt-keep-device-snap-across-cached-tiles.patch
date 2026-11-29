@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Wed, 25 Nov 2026 02:50:59 +0100
+Subject: [PATCH] Bug 2054387 - Qt: keep device-pixel snaps across cached
+ tiles.
+
+Video playback builds a frame every vsync, but a clean title tile does not
+re-snap its glyphs. Slots were dropped after 8 untouched frames, so the next
+invalidation rounded with no history and the title stepped by one pixel
+while the channel row stayed. Remember which scroll groups were in this
+frame's spatial tree and keep their slots until the group has been gone for
+8192 frames. A slot whose group was never noted still expires after 8
+frames. The 0.05 device-px band is unchanged.
+
+--- a/gfx/wr/webrender/src/spatial_node.rs
++++ b/gfx/wr/webrender/src/spatial_node.rs
+@@ -295,6 +295,23 @@
+ /// half away from zero). A full pixel of stick would freeze real motion.
+ const DEVICE_SNAP_HYSTERESIS: f32 = 0.05;
+ 
++/// How many frame builds a scroll group may miss before its slots are dropped.
++///
++/// A clean tile does not re-snap, but video playback still builds a frame
++/// every vsync. Forgetting a slot after a few untouched frames drops the pen,
++/// and the next invalidation rounds with no history. 8192 frames is about
++/// two minutes at 60fps: long enough for the gap between redraws of a cached
++/// title, short enough that a hidden tab does not keep its slots forever.
++const DEVICE_SNAP_GROUP_TTL: u32 = 8192;
++
++/// Slots whose group `update_tree` never noted still expire quickly, so a
++/// test key or a one-off id cannot live for the whole group TTL.
++const DEVICE_SNAP_UNNOTED_TTL: u32 = 8;
++
++/// Last-resort bound. Trimming by slot age would delete the cached-tile pens
++/// this map exists to keep, so an overflow clears the map instead.
++const DEVICE_SNAP_SLOT_CAP: usize = 262_144;
++
+ /// Slot identities. Rect and composite tags are multiplied by 4 and added to
+ /// the edge index (0 min-x, 1 min-y, 2 max-x, 3 max-y), so those products must
+ /// not collide with a scalar tag. Glyph axes use `SNAP_TAG_GLYPH` and +1.
+@@ -335,6 +352,8 @@
+     active: bool,
+     generation: u32,
+     slots: FastHashMap<SnapSlotKey, SnapSlot>,
++    /// Scroll/pipeline group → generation it was last seen in `update_tree`.
++    groups: FastHashMap<u64, u32>,
+ }
+ 
+ thread_local! {
+@@ -342,14 +361,16 @@
+         active: false,
+         generation: 0,
+         slots: FastHashMap::default(),
++        groups: FastHashMap::default(),
+     });
+ }
+ 
+ /// Arms device-snap hysteresis for one frame build. `FrameBuilder::build`
+ /// holds it across `update_tree` and primitive preparation. Hit-testing calls
+ /// `update_tree` without one, so it stays on the stateless round and cannot
+-/// consume the frame's slots. Dropping the guard (including on unwind) forgets
+-/// slots that have not been touched for 8 frames.
++/// consume the frame's slots. Dropping the guard (including on unwind) keeps
++/// slots whose group was noted within `DEVICE_SNAP_GROUP_TTL` frames, and
++/// drops an unnoted slot after 8 frames.
+ #[must_use = "device snap hysteresis ends when this guard drops"]
+ pub(crate) struct DeviceSnapFrame {
+     armed: bool,
+@@ -383,11 +404,37 @@
+             };
+             let generation = mem.generation;
+             mem.active = false;
+-            mem.slots.retain(|_, slot| generation.wrapping_sub(slot.generation) < 8);
++            mem.groups.retain(|_, seen| {
++                generation.wrapping_sub(*seen) < DEVICE_SNAP_GROUP_TTL
++            });
++            // `retain` on slots cannot borrow `groups` at the same time.
++            let groups = std::mem::take(&mut mem.groups);
++            mem.slots.retain(|key, slot| {
++                groups.contains_key(&key.group)
++                    || generation.wrapping_sub(slot.generation) < DEVICE_SNAP_UNNOTED_TTL
++            });
++            mem.groups = groups;
++            if mem.slots.len() > DEVICE_SNAP_SLOT_CAP {
++                mem.slots.clear();
++            }
+         });
+     }
+ }
+ 
++/// Record that `group` is in this frame's spatial tree. No-op when no
++/// `DeviceSnapFrame` is armed, so hit-testing's `update_tree` does not refresh
++/// timestamps. Must not run while a sticky snap holds the map.
++pub(crate) fn note_snap_group(group: u64) {
++    DEVICE_SNAP.with(|cell| {
++        let mut mem = cell.borrow_mut();
++        if !mem.active {
++            return;
++        }
++        let generation = mem.generation;
++        mem.groups.insert(group, generation);
++    });
++}
++
+ /// `floor` saturated into `i32`. Floor, not round: a wobble around n+0.5 stays
+ /// in the same bucket, and a wobble across an integer changes the bucket only
+ /// where both sides already round to the same pixel. Negative values floor
+@@ -1656,3 +1703,60 @@
+     // No guard: the same wobble rounds on its own again.
+     assert_eq!(round_device_pixel_sticky(100.52, key), 101.0);
+ }
++
++#[test]
++fn sticky_slot_survives_while_its_group_is_noted() {
++    // A cached tile does not re-snap for many frames. Noting the group on
++    // those frames must keep the pen. The old 8-frame window would return 101.
++    let key = SnapSlotKey { group: 42, tag: 99, a: 1, b: 2, c: 3, d: 4 };
++    {
++        let frame = DeviceSnapFrame::begin();
++        note_snap_group(42);
++        assert_eq!(round_device_pixel_sticky(100.2, key), 100.0);
++        drop(frame);
++    }
++    for _ in 0..30 {
++        let frame = DeviceSnapFrame::begin();
++        note_snap_group(42);
++        drop(frame);
++    }
++    let frame = DeviceSnapFrame::begin();
++    note_snap_group(42);
++    assert_eq!(round_device_pixel_sticky(100.52, key), 100.0);
++    drop(frame);
++}
++
++#[test]
++fn sticky_unnoted_slot_expires_after_eight_frames() {
++    let key = SnapSlotKey { group: 7, tag: 3, a: 4, b: 5, c: 6, d: 8 };
++    {
++        let frame = DeviceSnapFrame::begin();
++        assert_eq!(round_device_pixel_sticky(100.2, key), 100.0);
++        drop(frame);
++    }
++    for _ in 0..DEVICE_SNAP_UNNOTED_TTL {
++        let frame = DeviceSnapFrame::begin();
++        drop(frame);
++    }
++    let frame = DeviceSnapFrame::begin();
++    assert_eq!(round_device_pixel_sticky(100.52, key), 101.0);
++    drop(frame);
++}
++
++#[test]
++fn sticky_noted_group_expires_after_it_leaves_the_tree() {
++    let key = SnapSlotKey { group: 99, tag: 1, a: 0, b: 0, c: 0, d: 0 };
++    {
++        let frame = DeviceSnapFrame::begin();
++        note_snap_group(99);
++        assert_eq!(round_device_pixel_sticky(100.2, key), 100.0);
++        drop(frame);
++    }
++    for _ in 0..DEVICE_SNAP_GROUP_TTL {
++        let frame = DeviceSnapFrame::begin();
++        drop(frame);
++    }
++    let frame = DeviceSnapFrame::begin();
++    assert_eq!(round_device_pixel_sticky(100.52, key), 101.0);
++    drop(frame);
++}
+--- a/gfx/wr/webrender/src/spatial_tree.rs
++++ b/gfx/wr/webrender/src/spatial_tree.rs
+@@ -11,7 +11,7 @@
+ use crate::print_tree::{PrintableTree, PrintTree, PrintTreePrinter};
+ use crate::scene::SceneProperties;
+ use crate::spatial_node::{ReferenceFrameInfo, SpatialNode, SpatialNodeDescriptor, SpatialNodeType, StickyFrameInfo};
+-use crate::spatial_node::{pipeline_snap_group, scroll_snap_group};
++use crate::spatial_node::{note_snap_group, pipeline_snap_group, scroll_snap_group};
+ use crate::spatial_node::{ScrollFrameInfo, ScrollFrameKind, SceneSpatialNode, SpatialNodeInfo};
+ use crate::util::{FastTransform, LayoutToWorldFastTransform, MatrixHelpers, ScaleOffset, scale_factors};
+ use smallvec::SmallVec;
+@@ -1127,6 +1127,9 @@
+         };
+         let node = &mut self.spatial_nodes[node_index.0 as usize];
+         node.snap_group = snap_group;
++        // Glyph and quad slots are written only when that tile is dirty.
++        // Noting the group every build is what keeps them across the gap.
++        note_snap_group(snap_group);
+ 
+         node.update(
+             &self.update_state_stack,

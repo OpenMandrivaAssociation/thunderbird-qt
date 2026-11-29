@@ -1,0 +1,33 @@
+From 850aa083270f92d32ce5ba0255e52c3d0e10d405 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:43:26 +0100
+Subject: [PATCH] Bug 2054387 - Qt: drop removed PrintTargetPDF sources.
+
+Firefox 160 renamed these to PrintTargetSkPDF, which is already built for every toolkit.
+---
+ gfx/thebes/moz.build | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/gfx/thebes/moz.build b/gfx/thebes/moz.build
+index 1a20c2f340a5..2104fb9462ae 100644
+--- a/gfx/thebes/moz.build
++++ b/gfx/thebes/moz.build
+@@ -155,15 +155,11 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
+         "gfxFT2FontBase.h",
+         "gfxPlatformQt.h",
+     ]
+-    EXPORTS.mozilla.gfx += [
+-        "PrintTargetPDF.h",
+-    ]
+     SOURCES += [
+         "gfxFcPlatformFontList.cpp",
+         "gfxFT2FontBase.cpp",
+         "gfxFT2Utils.cpp",
+         "gfxPlatformQt.cpp",
+-        "PrintTargetPDF.cpp",
+     ]
+     CXXFLAGS += CONFIG["MOZ_QT6_CFLAGS"]
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,43 @@
+From 7db2088150802cfa439c70f39e86957f115e72fc Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:01:55 +0100
+Subject: [PATCH] Bug 2054387 - Qt: clear WindowTransparentForInput on
+ Enable(true)
+
+---
+ widget/qt/nsWindow.cpp | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+index 8fba48ec61be..635128c81ff4 100644
+--- a/widget/qt/nsWindow.cpp
++++ b/widget/qt/nsWindow.cpp
+@@ -577,10 +577,22 @@ void nsWindow::Resize(const DesktopRect& aRect, bool aRepaint) {
+ 
+ void nsWindow::Enable(bool aState) {
+   mEnabled = aState;
+-  if (mQtWindow) {
+-    mQtWindow->setFlags(mQtWindow->flags() |
+-                        (aState ? Qt::WindowFlags() : Qt::WindowTransparentForInput));
++  if (!mQtWindow) {
++    return;
++  }
++  // EnableParent(false) during AppWindow::ShowModal sets
++  // WindowTransparentForInput so the parent ignores clicks while a modal
++  // (e.g. TB system-integration after account Finish) is up.
++  // The old code only ORed the flag on and never cleared it on Enable(true),
++  // so after the modal closed the main window stayed permanently
++  // input-transparent — no clicks, not even the close button.
++  Qt::WindowFlags flags = mQtWindow->flags();
++  if (aState) {
++    flags &= ~Qt::WindowTransparentForInput;
++  } else {
++    flags |= Qt::WindowTransparentForInput;
+   }
++  mQtWindow->setFlags(flags);
+ }
+ 
+ bool nsWindow::IsEnabled() const { return mEnabled; }
+-- 
+2.56.1
+

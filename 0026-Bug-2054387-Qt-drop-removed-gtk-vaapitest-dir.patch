@@ -1,0 +1,29 @@
+From 76e5c65d5e94271b433d196fa084fd509dc8b2dd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:47:24 +0100
+Subject: [PATCH] Bug 2054387 - Qt: do not build the removed GTK vaapitest
+ directory.
+
+Firefox 160 moved the VAAPI probe into toolkit/xre/gfxtest.
+---
+ widget/qt/moz.build | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/widget/qt/moz.build b/widget/qt/moz.build
+index 68766ca58ddd..2b88b20c9812 100644
+--- a/widget/qt/moz.build
++++ b/widget/qt/moz.build
+@@ -125,8 +125,8 @@ if CONFIG["MOZ_ENABLE_DBUS"]:
+         CFLAGS += CONFIG["MOZ_WAYLAND_CFLAGS"]
+         CXXFLAGS += CONFIG["MOZ_WAYLAND_CFLAGS"]
+ 
+-if CONFIG["MOZ_ENABLE_VAAPI"]:
+-    DIRS += ["../gtk/vaapitest"]
++# Firefox 160 moved the VAAPI probe into toolkit/xre/gfxtest (program
++# "gfxtest"). widget/gtk/vaapitest no longer exists.
+ 
+ # Qt moc-generated sources for Q_OBJECT types.
+ moc_headers = [
+-- 
+2.56.1
+

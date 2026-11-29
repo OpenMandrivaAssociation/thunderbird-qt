@@ -1,0 +1,130 @@
+From 895a59543a6707e4541be3aa9b88d26ff2963395 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:01:56 +0100
+Subject: [PATCH] Bug 2054387 - Qt: safe stacking reclaim without focus-handler
+ loops
+
+---
+ widget/qt/QtWindowBridge.cpp |  3 +++
+ widget/qt/nsWindow.cpp       | 33 ++++++++++++++++++++++++++-------
+ widget/qt/nsWindow.h         |  8 +++++---
+ 3 files changed, 34 insertions(+), 10 deletions(-)
+
+diff --git a/widget/qt/QtWindowBridge.cpp b/widget/qt/QtWindowBridge.cpp
+index aff92a2b96f1..8ad784d75b8b 100644
+--- a/widget/qt/QtWindowBridge.cpp
++++ b/widget/qt/QtWindowBridge.cpp
+@@ -287,7 +287,10 @@ void QtWindowBridge::keyReleaseEvent(QKeyEvent* aEvent) {
+ void QtWindowBridge::mousePressEvent(QMouseEvent* aEvent) {
+   // Activate only windows that should own chrome focus. Popups, Media PiP and
+   // alerts must not steal activation (tab goes inactive, media pauses, etc.).
++  // raise() matters on KDE/Wayland: requestActivate alone often does not
++  // restack after a no-focus menu demoted the surface.
+   if (mWidget && mWidget->ShouldAcceptActivate()) {
++    raise();
+     requestActivate();
+   }
+   if (mWidget) {
+diff --git a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+index 635128c81ff4..176ea83a2b45 100644
+--- a/widget/qt/nsWindow.cpp
++++ b/widget/qt/nsWindow.cpp
+@@ -484,14 +484,13 @@ void nsWindow::Show(bool aState) {
+         mIsAlert || isNoFocusPopup ||
+         (mAlwaysOnTop && mPiPType != PiPType::DocumentPiP);
+     if (noStealFocus && mTransientParentWidget) {
+-      // Single parent reclaim only — no retries, no suppress timer.
++      // Parent must stay in front of other apps while a no-focus menu is open.
+       mTransientParentWidget->ReclaimActivation();
+-      mTransientParentWidget->ScheduleReclaimActivation();
++      mTransientParentWidget->ScheduleChromeLifecycleReclaim();
+     } else if (!IsPopup() && !mIsAlert && ShouldAcceptActivate()) {
+-      // Dialog/top-level: raise this window only (not parent). Parent raise
+-      // while a dialog maps fights focus and freezes input on KDE/Wayland.
++      // Dialog/top-level: raise this window only (not parent).
+       ReclaimActivation();
+-      ScheduleReclaimActivation();
++      ScheduleChromeLifecycleReclaim();
+     }
+ #ifdef ACCESSIBILITY
+     if (a11y::ShouldA11yBeEnabled()) {
+@@ -511,7 +510,8 @@ void nsWindow::Show(bool aState) {
+         (isNoFocusPopup || mIsAlert || mWindowType == WindowType::Dialog);
+     mQtWindow->hide();
+     if (reclaimParentOnHide) {
+-      mTransientParentWidget->ScheduleReclaimActivation();
++      mTransientParentWidget->ReclaimActivation();
++      mTransientParentWidget->ScheduleChromeLifecycleReclaim();
+     }
+   }
+ }
+@@ -593,6 +593,13 @@ void nsWindow::Enable(bool aState) {
+     flags |= Qt::WindowTransparentForInput;
+   }
+   mQtWindow->setFlags(flags);
++  // After a modal, KWin often leaves the parent stacked behind other apps.
++  // One-shot reclaim is safe here (not in focus handlers): Enable(true) runs
++  // once when the modal exits, with a fresh user-interaction context.
++  if (aState && mIsVisible && ShouldAcceptActivate()) {
++    ReclaimActivation();
++    ScheduleReclaimActivation();
++  }
+ }
+ 
+ bool nsWindow::IsEnabled() const { return mEnabled; }
+@@ -852,11 +859,16 @@ void nsWindow::ReclaimActivation() {
+ }
+ 
+ void nsWindow::ScheduleReclaimActivation() {
++  // Default: next event-loop turn only.
++  ScheduleReclaimActivationAfter(0);
++}
++
++void nsWindow::ScheduleReclaimActivationAfter(int aDelayMs) {
+   if (!mQtWindow || mIsDestroyed || !ShouldAcceptActivate()) {
+     return;
+   }
+   QPointer<QtWindowBridge> weak = mQtWindow.get();
+-  QTimer::singleShot(0, mQtWindow.get(), [weak]() {
++  QTimer::singleShot(aDelayMs, mQtWindow.get(), [weak]() {
+     if (!weak) {
+       return;
+     }
+@@ -866,6 +878,13 @@ void nsWindow::ScheduleReclaimActivation() {
+   });
+ }
+ 
++void nsWindow::ScheduleChromeLifecycleReclaim() {
++  // Fixed short delays after popup/dialog map-unmap only. Not re-armed from
++  // focus events, so this cannot form the input-freeze loop.
++  ScheduleReclaimActivationAfter(0);
++  ScheduleReclaimActivationAfter(100);
++}
++
+ bool nsWindow::HasVisibleTransientChild(const nsWindow* aOther) const {
+   return aOther && aOther->mTransientParentWidget == this && aOther->mIsVisible;
+ }
+diff --git a/widget/qt/nsWindow.h b/widget/qt/nsWindow.h
+index e90ce87fa09c..1c97b3aec370 100644
+--- a/widget/qt/nsWindow.h
++++ b/widget/qt/nsWindow.h
+@@ -112,11 +112,13 @@ class nsWindow final : public nsIWidget {
+   // True when this window may become the active chrome window (not PiP/alert).
+   bool ShouldAcceptActivate() const;
+ 
+-  // One-shot raise+requestActivate. Only from Show/Hide of chrome popups
+-  // or dialogs — never from focus/activation handlers (that loops on Wayland
+-  // and freezes all input).
++  // One-shot raise+requestActivate. Only from Show/Hide/Enable/mouse —
++  // never from focus/activation handlers (that loops on Wayland).
+   void ReclaimActivation();
+   void ScheduleReclaimActivation();
++  void ScheduleReclaimActivationAfter(int aDelayMs);
++  // Fixed 0+100ms reclaim after popup/dialog lifecycle (not focus-driven).
++  void ScheduleChromeLifecycleReclaim();
+   // True if aOther is a visible transient child of this window.
+   bool HasVisibleTransientChild(const nsWindow* aOther) const;
+   bool HasAnyVisibleTransientChild() const;
+-- 
+2.56.1
+

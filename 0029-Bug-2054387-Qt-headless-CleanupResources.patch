@@ -1,0 +1,30 @@
+From f37a7ca303bc0ec8299db628c8ff8fe842aa946c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 08:42:09 +0100
+Subject: [PATCH] Bug 2054387 - Qt: implement headless RecvCleanupResources.
+
+The Qt compositor protocol has the same CleanupResources message as GTK.
+HeadlessCompositorWidgetParent only implemented it for GTK, so the Qt
+build could not allocate that final class.
+---
+ widget/headless/HeadlessCompositorWidgetParent.h | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/widget/headless/HeadlessCompositorWidgetParent.h b/widget/headless/HeadlessCompositorWidgetParent.h
+index 021b162fcb1d..7833168e4b30 100644
+--- a/widget/headless/HeadlessCompositorWidgetParent.h
++++ b/widget/headless/HeadlessCompositorWidgetParent.h
+@@ -45,7 +45,9 @@ class HeadlessCompositorWidgetParent final : public PCompositorWidgetParent,
+       const TransparencyMode& aMode) override;
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
++  // GTK and Qt share the CleanupResources protocol message. A headless
++  // widget has no native window resources to release.
+   mozilla::ipc::IPCResult RecvCleanupResources() override { return IPC_OK(); }
+ #endif
+ 
+-- 
+2.56.1
+

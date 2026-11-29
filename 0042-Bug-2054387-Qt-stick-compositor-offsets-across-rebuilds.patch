@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Wed, 25 Nov 2026 07:16:43 +0100
+Subject: [PATCH] Bug 2054387 - Qt: stick compositor offsets across scene rebuilds.
+
+The chat edge and the label on it still stepped one pixel after the
+video blit kept its own pixel. The compositor offset was keyed by the
+spatial-node index. A live page rebuilds that index on every scene
+(chat, captions, the player clock), the slot is empty, and the next
+frame rounds with no history. A value on either side of n+0.5 then
+steps the slice.
+
+Key the slot by the node's layout identity and the floor of the device
+offset. The floor stays put while the offset wobbles around n+0.5, and
+a scroll's external id survives the rebuild.
+
+The 0.05 device-px band and the 1/128 quantum are unchanged. A wobble
+inside the band sticks, a real move past it still steps one pixel, and
+the first frame with no history still rounds half-away.
+
+--- a/gfx/wr/webrender/src/spatial_node.rs
++++ b/gfx/wr/webrender/src/spatial_node.rs
+@@ -337,9 +337,12 @@
+ 
+ /// Identity of one snapped scalar. `group` is the scroll/pipeline hash. The
+ /// `i32`s are floors of a stable local position (or a child index), never the
+-/// device value being rounded: floor of that value is stable across a wobble
+-/// around n+0.5, but keying the slot on it would split two rects that share a
+-/// column, and keying on the raw value would miss every frame.
++/// raw device value being rounded: floor of that value is stable across a
++/// wobble around n+0.5, but keying a rect slot on the device floor would split
++/// two rects that share a column, and keying on the raw value would miss every
++/// frame. `SNAP_TAG_RELATIVE` stores that floor in `c` anyway. Its layout
++/// anchor is not unique, and the floor separates two anchors that land in
++/// different columns.
+ #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+ pub(crate) struct SnapSlotKey {
+     pub group: u64,
+@@ -683,6 +686,43 @@
+         )
+     }
+ 
++    /// Slot identity for one axis of `SNAP_TAG_RELATIVE`.
++    ///
++    /// `apply_updates` reassigns spatial-node indices on every scene build.
++    /// Keying the compositor offset on that index drops the previous pixel
++    /// whenever a live page rebuilds (chat, captions, the player clock), and
++    /// the next frame stateless-rounds. A value sitting on either side of
++    /// n+0.5 then steps the whole slice by a pixel. The layout anchor survives
++    /// the rebuild: a scroll frame's external id, a sticky frame's frame rect,
++    /// a reference frame's origin. `axis_bucket` is the floor of the device
++    /// offset being rounded. It stays put while that offset wobbles around
++    /// n+0.5, and it separates two anchors that share a layout origin but sit
++    /// in different device columns. Two anchors inside one device pixel share
++    /// the slot. Outside the 0.05 band each still takes its own pixel; inside
++    /// the band, sharing keeps them on one pixel.
++    pub(crate) fn relative_snap_anchor(&self, axis_bucket: i32, axis: u32) -> (i32, i32, i32, i32) {
++        let (a, b) = match self.node_type {
++            SpatialNodeType::ScrollFrame(ref info) => {
++                let ExternalScrollId(scroll, pipeline) = info.external_id;
++                (
++                    scroll as i32,
++                    (scroll >> 32) as i32
++                        ^ pipeline.0 as i32
++                        ^ (pipeline.1 as i32).wrapping_mul(0x9E37),
++                )
++            }
++            SpatialNodeType::StickyFrame(ref info) => (
++                bucket_coord(info.frame_rect.min.x),
++                bucket_coord(info.frame_rect.min.y),
++            ),
++            SpatialNodeType::ReferenceFrame(ref info) => (
++                bucket_coord(info.origin_in_parent_reference_frame.x),
++                bucket_coord(info.origin_in_parent_reference_frame.y),
++            ),
++        };
++        (a, b, axis_bucket, axis as i32)
++    }
++
+     pub fn set_scroll_offsets(&mut self, mut offsets: Vec<SampledScrollOffset>) -> bool {
+         debug_assert!(offsets.len() > 0);
+ 
+--- a/gfx/wr/webrender/src/picture.rs
++++ b/gfx/wr/webrender/src/picture.rs
+@@ -107,7 +107,8 @@
+ use api::ImageBufferKind;
+ use crate::clip::{ClipChainInstance, ClipDataStore, ClipNodeId, ClipNodeFlags};
+ use crate::spatial_node::{
+-    round_device_pixel, round_device_rect, snap_device_edge, SnapSlotKey, SNAP_TAG_RELATIVE,
++    bucket_coord, round_device_pixel, round_device_rect, snap_device_edge, SnapSlotKey,
++    SNAP_TAG_RELATIVE,
+ };
+ use crate::spatial_tree::{SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace};
+ use crate::composite::{tile_kind, CompositeTileSurface, NativeTileId};
+@@ -1661,24 +1662,46 @@
+     // Compositors expect things to be aligned on device pixels. Logic at a higher
+     // level ensures that is true, but floating point inaccuracy can sometimes
+     // result in small differences, so remove them here. A value within 0.05px of
+-    // the rounding boundary keeps the pixel from the previous frame; the slot is
+-    // per child node, because children of one scroll share a snap group and do
+-    // not share an offset. The node index changes when the scene is rebuilt, which
+-    // drops one frame of hysteresis rather than applying a sibling's pixel.
+-    let (group, stick) = spatial_tree
+-        .get_spatial_node(child_spatial_node_index)
+-        .device_snap_params();
+-    let child_index = child_spatial_node_index.0 as i32;
++    // the rounding boundary keeps the pixel from the previous frame. Children of
++    // one scroll share a snap group and do not share an offset, so the slot is
++    // per child, but not by spatial-node index. That index is wiped on every
++    // scene build, and a live page rebuilds often enough that the next frame
++    // stateless-rounds and a slice near n+0.5 steps by a pixel. The anchor is
++    // the node's layout identity plus the floor of this device offset.
+     let offset = scale_offset.offset;
++    let (group, stick, anchor_x, anchor_y) = {
++        let child = spatial_tree.get_spatial_node(child_spatial_node_index);
++        let (group, stick) = child.device_snap_params();
++        (
++            group,
++            stick,
++            child.relative_snap_anchor(bucket_coord(offset.x), 0),
++            child.relative_snap_anchor(bucket_coord(offset.y), 1),
++        )
++    };
+     scale_offset.offset = Vector2D::new(
+         snap_device_edge(
+             offset.x,
+-            SnapSlotKey { group, tag: SNAP_TAG_RELATIVE, a: child_index, b: 0, c: 0, d: 0 },
++            SnapSlotKey {
++                group,
++                tag: SNAP_TAG_RELATIVE,
++                a: anchor_x.0,
++                b: anchor_x.1,
++                c: anchor_x.2,
++                d: anchor_x.3,
++            },
+             stick,
+         ),
+         snap_device_edge(
+             offset.y,
+-            SnapSlotKey { group, tag: SNAP_TAG_RELATIVE, a: child_index, b: 1, c: 0, d: 0 },
++            SnapSlotKey {
++                group,
++                tag: SNAP_TAG_RELATIVE,
++                a: anchor_y.0,
++                b: anchor_y.1,
++                c: anchor_y.2,
++                d: anchor_y.3,
++            },
+             stick,
+         ),
+     );

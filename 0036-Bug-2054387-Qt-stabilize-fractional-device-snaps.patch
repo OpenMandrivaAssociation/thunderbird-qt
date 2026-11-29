@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 23:20:00 +0100
+Subject: [PATCH] Bug 2054387 - Qt: stabilize fractional device-pixel snaps.
+
+A 1/128px grid still lets one app-unit of error (dpr/60 device pixels)
+cross a half-pixel tie at 1.5x and above. Caption backgrounds, tile
+rects and glyph pens were still raw-rounded, so a redraw stepped by a
+pixel while the chrome stayed put. Quantize those snaps on a 1/8px
+grid. Exact halves stay half-away-from-zero. Negative shadow ties stay
+toward +inf, matching the glyph pens.
+
+---
+diff --git a/gfx/wr/webrender/res/ps_text_run.glsl b/gfx/wr/webrender/res/ps_text_run.glsl
+index 05dc705..5b455a1 100644
+--- a/gfx/wr/webrender/res/ps_text_run.glsl
++++ b/gfx/wr/webrender/res/ps_text_run.glsl
+@@ -66,6 +66,15 @@ TextRun fetch_text_run(int address) {
+     return TextRun(data);
+ }
+ 
++// Half-away-from-zero quantize onto the 1/8 device-pixel grid. Matches Rust
++// `quantize_device_offset` (DEVICE_OFFSET_QUANTUM = 1/8). `floor(v + 0.5)` is
++// not used on its own: it disagrees with Rust `round` on negative halves.
++// Quantizing before the pen snap keeps a glyph an app-unit below n+0.5 on the
++// same pixel as the exact half, so a caption does not step when its tile redraws.
++float quantize_device_px(float v) {
++    return sign(v) * floor(abs(v) * 8.0 + 0.5) / 8.0;
++}
++
+ void main() {
+     Instance instance = decode_instance_attributes();
+     PrimitiveHeader ph = fetch_prim_header(instance.prim_header_address);
+@@ -117,10 +126,11 @@ void main() {
+     }
+ 
+     // Snap the glyph pen to the device grid. In device mode `glyph.offset` is
+-    // the CPU's exact unsnapped pen in absolute device space, so this floor
+-    // operates on a value received verbatim and is bit-exact with what the CPU
+-    // would have computed. A strike glyph rounds to nearest; everything else
+-    // keeps the sub-pixel axis's floor bias, which pairs with the quarter-pixel
++    // the CPU's exact unsnapped pen in absolute device space. Quantize onto the
++    // 1/8px grid before the biased floor so a pen an app-unit below n+0.5 takes
++    // the same pixel as the exact half (Rust `round_device_pixel`). A strike
++    // glyph rounds to nearest; everything else keeps the sub-pixel axis's floor
++    // bias, which pairs with the quarter-pixel
+     // offset baked into the rasterized variant.
+     // A rotated / skewed run (SUBPX_DIR_MIXED) carries a quarter-pixel offset on
+     // both axes, so it snaps to a quarter-pixel grid instead of rounding each
+@@ -137,7 +147,9 @@ void main() {
+     } else {
+         snap_bias = vec2(0.5);
+     }
+-    vec2 device_pen = floor(glyph.offset + snap_bias);
++    vec2 device_pen = floor(vec2(
++        quantize_device_px(glyph.offset.x),
++        quantize_device_px(glyph.offset.y)) + snap_bias);
+ 
+     float inv_dps = 1.0 / task.device_pixel_scale;
+ 
+diff --git a/gfx/wr/webrender/src/batch.rs b/gfx/wr/webrender/src/batch.rs
+index 6e63453..97fd772 100644
+--- a/gfx/wr/webrender/src/batch.rs
++++ b/gfx/wr/webrender/src/batch.rs
+@@ -8,6 +8,7 @@ use api::units::*;
+ use crate::command_buffer::PrimitiveCommand;
+ use crate::pattern::PatternKind;
+ use crate::renderer::GpuBufferAddress;
++use crate::spatial_node::quantize_device_offset;
+ use crate::spatial_tree::{SpatialNodeIndex, SpatialTree};
+ use glyph_rasterizer::{GlyphFormat, SubpixelDirection};
+ use crate::gpu_types::{PrimitiveHeaders, ZBufferId, ZBufferIdGenerator};
+@@ -1313,7 +1314,11 @@ impl BatchBuilder {
+                                             break;
+                                         }
+                                     };
+-                                    let raster_glyph_offset = (transformed_offset + snap_bias).floor();
++                                    let quantized = DevicePoint::new(
++                                        quantize_device_offset(transformed_offset.x),
++                                        quantize_device_offset(transformed_offset.y),
++                                    );
++                                    let raster_glyph_offset = (quantized + snap_bias).floor();
+                                     let raster_text_offset = (
+                                         glyph_transform.transform_vector2d(text_offset) +
+                                         glyph_translation +
+@@ -1341,7 +1346,12 @@ impl BatchBuilder {
+                                 for glyph in glyphs {
+                                     let glyph_offset = prim_data.glyphs[glyph.index_in_text_run as usize].point + prim_header.pattern_rect.min.to_vector();
+                                     let glyph_scale = LayoutToDeviceScale::new(glyph_raster_scale / glyph.scale);
+-                                    let raster_glyph_offset = (glyph_offset * LayoutToDeviceScale::new(glyph_raster_scale) + snap_bias).floor() / glyph.scale;
++                                    let scaled = glyph_offset * LayoutToDeviceScale::new(glyph_raster_scale);
++                                    let quantized = DevicePoint::new(
++                                        quantize_device_offset(scaled.x),
++                                        quantize_device_offset(scaled.y),
++                                    );
++                                    let raster_glyph_offset = (quantized + snap_bias).floor() / glyph.scale;
+                                     let local_glyph_rect = LayoutRect::from_origin_and_size(
+                                         (glyph.offset + raster_glyph_offset.to_vector()) / glyph_scale + text_offset,
+                                         glyph.size.to_f32() / glyph_scale,
+diff --git a/gfx/wr/webrender/src/composite.rs b/gfx/wr/webrender/src/composite.rs
+index b26400d..194a46a 100644
+--- a/gfx/wr/webrender/src/composite.rs
++++ b/gfx/wr/webrender/src/composite.rs
+@@ -7,7 +7,7 @@ use api::units::*;
+ use api::ColorDepth;
+ use crate::image_source::resolve_image;
+ use crate::picture::ResolvedSurfaceTexture;
+-use crate::spatial_node::round_device_pixel;
++use crate::spatial_node::round_device_rect;
+ use crate::renderer::GpuBufferBuilderF;
+ use euclid::{Box2D, SideOffsets2D};
+ use crate::gpu_types::{ZBufferId, ZBufferIdGenerator};
+@@ -825,7 +825,7 @@ impl CompositeState {
+     /// Calculate the device-space rect of a local compositor surface rect.
+     ///
+     /// The draw compositor blits cached tiles at this rect. Quantize each edge
+-    /// before rounding so an edge a few ulps below n+0.5 (a CSS pixel times a
++    /// before rounding so an edge an app-unit below n+0.5 (a CSS pixel times a
+     /// fractional device scale lands on that tie) cannot flip the blit by a
+     /// pixel against tiles that were not redrawn. Exact n+0.5 is unchanged.
+     pub fn get_device_rect(
+@@ -835,16 +835,7 @@ impl CompositeState {
+     ) -> DeviceRect {
+         let transform = &self.transforms[transform_index.0];
+         let mapped: DeviceRect = transform.local_to_device.map_rect(local_rect);
+-        DeviceRect::new(
+-            DevicePoint::new(
+-                round_device_pixel(mapped.min.x),
+-                round_device_pixel(mapped.min.y),
+-            ),
+-            DevicePoint::new(
+-                round_device_pixel(mapped.max.x),
+-                round_device_pixel(mapped.max.y),
+-            ),
+-        )
++        round_device_rect(&mapped)
+     }
+ 
+     /// Calculate the device-space rect of a local compositor surface rect, normalized
+diff --git a/gfx/wr/webrender/src/picture.rs b/gfx/wr/webrender/src/picture.rs
+index 9b96978..52093aa 100644
+--- a/gfx/wr/webrender/src/picture.rs
++++ b/gfx/wr/webrender/src/picture.rs
+@@ -106,7 +106,7 @@ use crate::pattern::filter::BlendFilterPattern;
+ use crate::segment::EdgeMask;
+ use api::ImageBufferKind;
+ use crate::clip::{ClipChainInstance, ClipDataStore, ClipNodeId, ClipNodeFlags};
+-use crate::spatial_node::round_device_pixel;
++use crate::spatial_node::{round_device_pixel, round_device_rect};
+ use crate::spatial_tree::{SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace};
+ use crate::composite::{tile_kind, CompositeTileSurface, NativeTileId};
+ use crate::composite::{CompositeTileDescriptor, CompositeTile};
+@@ -1658,9 +1658,9 @@ pub fn get_relative_scale_offset(
+ 
+     // Compositors expect things to be aligned on device pixels. Logic at a higher level ensures that is
+     // true, but floating point inaccuracy can sometimes result in small differences, so remove
+-    // them here. Quantize onto the 1/128px grid first, matching `snap_offset`: a value a few ulps
+-    // below n+0.5 (an exact half at fractional DPR, after the f32 round-trip) would otherwise
+-    // round the other way from the value it was meant to be and step cached tiles by a pixel.
++    // them here. Quantize onto the 1/8px grid first, matching `snap_offset`: a value an
++    // app-unit below n+0.5 (an exact half at fractional DPR) would otherwise round the
++    // other way from the value it was meant to be and step cached tiles by a pixel.
+     let offset = scale_offset.offset;
+     scale_offset.offset = Vector2D::new(
+         round_device_pixel(offset.x),
+@@ -1886,7 +1886,7 @@ fn prepare_tiled_picture_surface(
+                 .map(&tile.cached_surface.local_dirty_rect)
+                 .expect("bug");
+ 
+-            let device_rect = tile.device_tile_rect.round();
++            let device_rect = round_device_rect(&tile.device_tile_rect);
+             tile.device_dirty_rect = device_dirty_rect
+                 .round_out()
+                 .intersection(&device_rect)
+@@ -1977,7 +1977,9 @@ fn prepare_tiled_picture_surface(
+                     //           with both local / screen raster modes, but this involves a lot of
+                     //           changes to render task and picture code.
+                     let content_origin_f = tile.cached_surface.local_rect.min.cast_unit() * device_pixel_scale;
+-                    let content_origin = content_origin_f.round();
++                    let mut content_origin = content_origin_f;
++                    content_origin.x = round_device_pixel(content_origin.x);
++                    content_origin.y = round_device_pixel(content_origin.y);
+                     // TODO: these asserts used to have a threshold of 0.01 but failed intermittently the
+                     // gfx/layers/apz/test/mochitest/test_group_double_tap_zoom-2.html test on android.
+                     // moving the rectangles in space mapping conversion code to the Box2D representaton
+@@ -2158,10 +2160,11 @@ fn prepare_tiled_picture_surface(
+ 
+                 // Calculate the device_rect for the backdrop, which is just the backdrop_rect
+                 // converted into world space and scaled to device pixels.
+-                let backdrop_device_rect = map_pic_to_device
+-                    .map(&backdrop_rect)
+-                    .expect("bug: unable to map backdrop rect")
+-                    .round();
++                let backdrop_device_rect = round_device_rect(
++                    &map_pic_to_device
++                        .map(&backdrop_rect)
++                        .expect("bug: unable to map backdrop rect"),
++                );
+ 
+                 // If we already have a backdrop surface, update the device rect. Otherwise, create
+                 // a backdrop surface.
+diff --git a/gfx/wr/webrender/src/prim_store/text_run.rs b/gfx/wr/webrender/src/prim_store/text_run.rs
+index 1584223..44e883b 100644
+--- a/gfx/wr/webrender/src/prim_store/text_run.rs
++++ b/gfx/wr/webrender/src/prim_store/text_run.rs
+@@ -16,6 +16,7 @@ use crate::prim_store::{PrimTemplate, PrimTemplateCommonData};
+ use crate::renderer::{GpuBufferAddress, GpuBufferBuilderF, MAX_VERTEX_TEXTURE_WIDTH};
+ use crate::resource_cache::ResourceCache;
+ use crate::util::MatrixHelpers;
++use crate::spatial_node::quantize_device_offset;
+ use crate::spatial_tree::{SpatialTree, SpatialNodeIndex};
+ 
+ use super::storage;
+@@ -537,7 +538,12 @@ impl TextRun {
+ 
+             // As above for a shadow copy, but on the raster grid the pens snap to.
+             let adjust = |v: f32, bias: f32| {
+-                if bias == 0.5 { (v * glyph_raster_scale + 0.5).floor() / glyph_raster_scale - v } else { 0.0 }
++                if bias == 0.5 && glyph_raster_scale != 0.0 {
++                    let q = quantize_device_offset(v * glyph_raster_scale);
++                    (q + 0.5).floor() / glyph_raster_scale - v
++                } else {
++                    0.0
++                }
+             };
+             let pattern_rect = pattern_rect.translate(LayoutVector2D::new(
+                 adjust(shadow_offset.x, snap_bias.x),
+@@ -547,7 +553,11 @@ impl TextRun {
+             scratch.frame.glyph_keys.extend(self.glyphs.iter().map(|src| {
+                 let pos = pattern_rect.min + src.point.to_vector();
+                 let raster_pos = DevicePoint::new(pos.x * glyph_raster_scale, pos.y * glyph_raster_scale);
+-                let snapped = (raster_pos + snap_bias).floor();
++                let quantized = DevicePoint::new(
++                    quantize_device_offset(raster_pos.x),
++                    quantize_device_offset(raster_pos.y),
++                );
++                let snapped = (quantized + snap_bias).floor();
+                 glyph_offsets.push(snapped.to_vector());
+                 GlyphKey::new(src.index, raster_pos, subpx_dir)
+             }))
+diff --git a/gfx/wr/webrender/src/space.rs b/gfx/wr/webrender/src/space.rs
+index 7b7eb2e..bb2e035 100644
+--- a/gfx/wr/webrender/src/space.rs
++++ b/gfx/wr/webrender/src/space.rs
+@@ -10,6 +10,7 @@ use std::fmt;
+ use euclid::{Transform3D, Box2D, Point2D, Vector2D};
+ 
+ use api::units::{DevicePoint, DeviceRect, LayoutSideOffsets, LayoutVector2D};
++use crate::spatial_node::{quantize_device_offset, round_device_pixel, round_device_rect};
+ use crate::spatial_tree::{CoordinateSystemId, SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace};
+ use crate::surface::SurfaceInfo;
+ use crate::util::project_rect;
+@@ -341,7 +342,15 @@ impl SpaceSnapper {
+         let o = self.shadow_offset;
+         let (x, y) = if swap_xy { (o.y, o.x) } else { (o.x, o.y) };
+         let adjust = |v: f32, scale: f32, snap: bool| {
+-            if snap && scale != 0.0 { (v * scale + 0.5).floor() / scale - v } else { 0.0 }
++            if snap && scale != 0.0 {
++                // Ties stay toward +inf, matching glyph pens (`floor(x + 0.5)`).
++                // Quantize first so an offset one app-unit off a half pixel does
++                // not flip against the content it copies.
++                let q = quantize_device_offset(v * scale);
++                (q + 0.5).floor() / scale - v
++            } else {
++                0.0
++            }
+         };
+         let (ax, ay) = (adjust(x, scale_offset.scale.x, snap_x), adjust(y, scale_offset.scale.y, snap_y));
+         Some(if swap_xy { Vector2D::new(ay, ax) } else { Vector2D::new(ax, ay) })
+@@ -442,12 +451,12 @@ impl SpaceSnapper {
+                 let device_rect: DeviceRect = scale_offset.map_rect(&r);
+                 let snapped = DeviceRect::new(
+                     DevicePoint::new(
+-                        if snap_x { device_rect.min.x.round() } else { device_rect.min.x },
+-                        if snap_y { device_rect.min.y.round() } else { device_rect.min.y },
++                        if snap_x { round_device_pixel(device_rect.min.x) } else { device_rect.min.x },
++                        if snap_y { round_device_pixel(device_rect.min.y) } else { device_rect.min.y },
+                     ),
+                     DevicePoint::new(
+-                        if snap_x { device_rect.max.x.round() } else { device_rect.max.x },
+-                        if snap_y { device_rect.max.y.round() } else { device_rect.max.y },
++                        if snap_x { round_device_pixel(device_rect.max.x) } else { device_rect.max.x },
++                        if snap_y { round_device_pixel(device_rect.max.y) } else { device_rect.max.y },
+                     ),
+                 );
+                 let unmapped: Box2D<f32, F> = scale_offset.unmap_rect(&snapped);
+@@ -487,11 +496,11 @@ impl SpaceSnapper {
+                 let device_rect: DeviceRect = scale_offset.map_rect(&rect);
+                 let snapped: DeviceRect = match rounding {
+                     SnapRounding::Exact => unreachable!("returned above"),
+-                    SnapRounding::Nearest => device_rect.snap(),
++                    SnapRounding::Nearest => round_device_rect(&device_rect),
+                     SnapRounding::RoundOut => device_rect.round_out(),
+                     SnapRounding::Line { horizontal } =>
+                         snap_line_device_rect(&device_rect, horizontal ^ swap_xy),
+-                    SnapRounding::BorderInner { .. } if swap_xy => device_rect.snap(),
++                    SnapRounding::BorderInner { .. } if swap_xy => round_device_rect(&device_rect),
+                     SnapRounding::BorderInner { ref widths } => {
+                         // Map the inner rect from layout space the way content
+                         // meeting it maps its own rect, so both round a tie the
+@@ -580,14 +589,14 @@ fn snap_border_device_rect(
+         snapped_width(widths.right, scale_x),
+         snapped_width(widths.bottom, scale_y),
+     ) else {
+-        return r.snap();
++        return round_device_rect(r);
+     };
+ 
+     if inner.is_empty() {
+-        return r.snap();
++        return round_device_rect(r);
+     }
+-    let outer = r.snap();
+-    let inner = inner.snap();
++    let outer = round_device_rect(r);
++    let inner = round_device_rect(inner);
+ 
+     // Content meeting the inner edge snaps it to `inner`. Where the whole-pixel
+     // width measured from the snapped outer edge stops short of that, the gap
+@@ -610,20 +619,20 @@ fn snap_border_device_rect(
+ fn snap_line_device_rect(r: &DeviceRect, thin_is_y: bool) -> DeviceRect {
+     let snap_extent = |e: f32| if e > 0.0 { e.round().max(1.0) } else { 0.0 };
+     if thin_is_y {
+-        let min_y = r.min.y.round();
++        let min_y = round_device_pixel(r.min.y);
+         DeviceRect::from_floats(
+-            r.min.x.round(),
++            round_device_pixel(r.min.x),
+             min_y,
+-            r.max.x.round(),
++            round_device_pixel(r.max.x),
+             min_y + snap_extent(r.max.y - r.min.y),
+         )
+     } else {
+-        let min_x = r.min.x.round();
++        let min_x = round_device_pixel(r.min.x);
+         DeviceRect::from_floats(
+             min_x,
+-            r.min.y.round(),
++            round_device_pixel(r.min.y),
+             min_x + snap_extent(r.max.x - r.min.x),
+-            r.max.y.round(),
++            round_device_pixel(r.max.y),
+         )
+     }
+ }
+diff --git a/gfx/wr/webrender/src/spatial_node.rs b/gfx/wr/webrender/src/spatial_node.rs
+index 7eadca6..a13076e 100644
+--- a/gfx/wr/webrender/src/spatial_node.rs
++++ b/gfx/wr/webrender/src/spatial_node.rs
+@@ -235,18 +235,21 @@ pub struct SpatialNode {
+ /// float increments, e.g. 201.49994 vs 201.5). That tiny error sits on the
+ /// device-pixel snap tie and flips snapped content +/-1px frame-to-frame.
+ /// Fractional device scales hit the same tie: a CSS edge times 1.5 is n+0.5,
+-/// and the draw compositor blits cached tiles at the rounded device rect, so
+-/// the flip translates the tile against pixels that were not redrawn. 1/128 px
+-/// is far above that float noise yet far below a device pixel (about half
+-/// Gecko's app-unit granularity), so quantizing removes the noise without
+-/// disturbing genuine sub-pixel placement.
++/// and both the draw compositor and the rasterizer round that edge. One
++/// app-unit of error is `dpr/60` device pixels (0.025 at 1.5x, 0.033 at 2x,
++/// 0.05 at 3x). That is wider than a 1/16px grid, so a pen one app-unit below
++/// the tie and the exact half still rounded to opposite pixels. Tiles that
++/// redraw every frame (a video, a caption background) then step against tiles
++/// that were not invalidated. 1/8px absorbs an app-unit of error through 3x
++/// (half a quantum is 1/16px) and is still far below a device pixel.
+ ///
+ /// This is only ever applied to device-space values that are about to be
+ /// rounded. A reference frame's local origin is left exact: under a scaled
+-/// ancestor (an SVG viewBox, say) 1/128 of a local unit is a sizeable fraction
++/// ancestor (an SVG viewBox, say) 1/8 of a local unit is a sizeable fraction
+ /// of a device pixel, and unsnapped (anti-aliased) content below the frame
+-/// would visibly shift by it.
+-const DEVICE_OFFSET_QUANTUM: f32 = 1.0 / 128.0;
++/// would visibly shift by it. `quantize_device_px` in `ps_text_run.glsl` must
++/// use this same quantum.
++const DEVICE_OFFSET_QUANTUM: f32 = 1.0 / 8.0;
+ 
+ pub(crate) fn quantize_device_offset(value: f32) -> f32 {
+     (value / DEVICE_OFFSET_QUANTUM).round() * DEVICE_OFFSET_QUANTUM
+@@ -259,6 +262,16 @@ pub(crate) fn round_device_pixel(value: f32) -> f32 {
+     quantize_device_offset(value).round()
+ }
+ 
++/// Round each edge of a device rect the same way `round_device_pixel` does,
++/// so a rasterized tile and the rect it is blitted at cannot land on opposite
++/// sides of a half-pixel tie.
++pub(crate) fn round_device_rect(rect: &DeviceRect) -> DeviceRect {
++    DeviceRect::new(
++        DevicePoint::new(round_device_pixel(rect.min.x), round_device_pixel(rect.min.y)),
++        DevicePoint::new(round_device_pixel(rect.max.x), round_device_pixel(rect.max.y)),
++    )
++}
++
+ /// Snap an offset to be incorporated into a transform, where the local space
+ /// may be considered the world space. We assume raster scale is 1.0, which
+ /// may not always be correct if there are intermediate surfaces used, however
+@@ -629,8 +642,8 @@ impl SpatialNode {
+                 debug_assert_eq!(self.coordinate_system_id, CoordinateSystemId::root());
+                 let offset = self.content_transform.offset;
+                 let snapped = Vector2D::new(
+-                    quantize_device_offset(offset.x).round(),
+-                    quantize_device_offset(offset.y).round(),
++                    round_device_pixel(offset.x),
++                    round_device_pixel(offset.y),
+                 );
+                 self.slice_root_snap_offset = WorldVector2D::from_untyped(snapped - offset);
+                 self.content_transform.offset = snapped;
+@@ -1146,6 +1159,13 @@ fn quantize_keeps_half_pixel_ties_stable() {
+     );
+     assert_eq!(round_device_pixel(100.49994), 101.0);
+     assert_eq!(round_device_pixel(100.50006), 101.0);
++    // One app-unit below a half (dpr/60 device px) must take the same side as
++    // the exact half, or a redrawn video/caption steps by a pixel.
++    assert_eq!(round_device_pixel(100.475), 101.0);
++    assert_eq!(round_device_pixel(100.5 - 2.0 / 60.0), 101.0);
++    assert_eq!(round_device_pixel(100.5 - 3.0 / 60.0), 101.0);
++    // Just outside the 1/8px tie band stays on the original side.
++    assert_eq!(round_device_pixel(100.42), 100.0);
+     // Exact halves keep half-away-from-zero, including the negative tie.
+     assert_eq!(quantize_device_offset(100.5), 100.5);
+     assert_eq!(round_device_pixel(-0.5), -1.0);
+diff --git a/gfx/wr/webrender/src/tile_cache/mod.rs b/gfx/wr/webrender/src/tile_cache/mod.rs
+index 099e71c..adff041 100644
+--- a/gfx/wr/webrender/src/tile_cache/mod.rs
++++ b/gfx/wr/webrender/src/tile_cache/mod.rs
+@@ -41,6 +41,7 @@ use crate::resource_cache::{ResourceCache, ImageRequest};
+ use crate::scene_building::SliceFlags;
+ use crate::space::{SpaceMapper, SpaceSnapper};
+ use crate::render_task_graph::RenderTaskId;
++use crate::spatial_node::round_device_rect;
+ use crate::spatial_tree::{SpatialNodeIndex, SpatialTree};
+ use crate::surface::{SubpixelMode, SurfaceIndex, SurfaceInfo};
+ use crate::util::{ScaleOffset, MatrixHelpers, MaxRect};
+@@ -503,7 +504,7 @@ impl Tile {
+         // is just to deal with float accuracy. However, the valid rect is not
+         // always aligned to a device pixel. To handle this, round out to get all
+         // required pixels, and intersect with the tile device rect.
+-        let device_rect = self.device_tile_rect.round();
++        let device_rect = round_device_rect(&self.device_tile_rect);
+ 
+         // The device_valid_rect is referenced during `update_content_validity` so it
+         // must be updated here first.

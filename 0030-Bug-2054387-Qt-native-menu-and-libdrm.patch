@@ -1,0 +1,128 @@
+From 3a0969e37b58e45efd1fc8a04e30b77ca5121bb8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 09:06:39 +0100
+Subject: [PATCH] Bug 2054387 - Qt: update native menus and ffvpx libdrm
+ includes.
+
+Firefox 160 removed NativeMenu::Observer. The Qt menu now calls
+OnOpened, OnClosed, and OnWillActivateItem, and SetAttr takes
+IsKnownNewAttr.
+
+Vulkan video is enabled for Qt, so hwcontext_vulkan.c needs the libdrm
+include path that the GTK build already adds. xf86drm.h includes drm.h
+from that directory.
+---
+ media/ffvpx/libavutil/moz.build | 11 +++++++++++
+ widget/qt/NativeMenuQt.cpp      | 20 ++++++--------------
+ widget/qt/NativeMenuQt.h        |  7 -------
+ 3 files changed, 17 insertions(+), 21 deletions(-)
+
+diff --git a/media/ffvpx/libavutil/moz.build b/media/ffvpx/libavutil/moz.build
+index 9893132c47a1..4ba4e1fc0e87 100644
+--- a/media/ffvpx/libavutil/moz.build
++++ b/media/ffvpx/libavutil/moz.build
+@@ -81,6 +81,17 @@ if not CONFIG['MOZ_FFVPX_AUDIOONLY']:
+             'vulkan.c',
+         ]
+         SOURCES['hwcontext_vulkan.c'].flags += ['-DMOZ_FFVPX_VULKAN_LIBDRM']
++        # xf86drm.h includes <drm.h> from the libdrm include directory.
++        # The GTK branch below adds these CFLAGS for the whole directory;
++        # Qt enables Vulkan video too and needs them on this file.
++        if CONFIG['MOZ_SYSTEM_LIBDRM']:
++            SOURCES['hwcontext_vulkan.c'].flags += CONFIG['MOZ_LIBDRM_CFLAGS']
++        else:
++            LOCAL_INCLUDES += [
++                '/third_party/drm/drm/',
++                '/third_party/drm/drm/include',
++                '/third_party/drm/drm/include/libdrm',
++            ]
+     if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+         LOCAL_INCLUDES += ['/media/mozva']
+         SOURCES += [
+diff --git a/widget/qt/NativeMenuQt.cpp b/widget/qt/NativeMenuQt.cpp
+index 73d8ac9e327e..f7e5b3091a64 100644
+--- a/widget/qt/NativeMenuQt.cpp
++++ b/widget/qt/NativeMenuQt.cpp
+@@ -72,7 +72,7 @@ static MOZ_CAN_RUN_SCRIPT void PopupActivateItem(dom::Element& aElement) {
+                               nsGkAtoms::_false, eCaseMatters)) {
+       if (!*checked) {
+         aElement.SetAttr(kNameSpaceID_None, nsGkAtoms::checked, u"true"_ns,
+-                         true);
++                         true, dom::IsKnownNewAttr::No);
+       } else {
+         aElement.UnsetAttr(kNameSpaceID_None, nsGkAtoms::checked, true);
+       }
+@@ -191,10 +191,8 @@ void NativeMenuQt::OnItemTriggered(dom::Element* aItem) {
+     return;
+   }
+   mPendingActivation = aItem;
+-  // Match Cocoa: notify before hide / command (closes other menus, sets mode).
+-  for (NativeMenu::Observer* o : mObservers.Clone()) {
+-    o->OnNativeMenuWillActivateItem(aItem);
+-  }
++  // Notify the popup manager before hide / command.
++  OnWillActivateItem(aItem);
+ }
+ 
+ void NativeMenuQt::FinishHideAndActivate() {
+@@ -282,9 +280,7 @@ void NativeMenuQt::ShowMenuAnchored(nsIFrame* aClickedFrame,
+   mShowing = true;
+   // Callers already fired popupshowing and approved it.
+   FirePopupEvent(eXULPopupShown);
+-  for (NativeMenu::Observer* o : mObservers.Clone()) {
+-    o->OnNativeMenuOpened();
+-  }
++  OnOpened();
+ 
+   nsPresContext* pc = aClickedFrame->PresContext();
+   const CSSIntRect aRect = aPopupFrame->GetScreenAnchorRect();
+@@ -328,9 +324,7 @@ void NativeMenuQt::ShowMenuAtPosition(nsIFrame* aClickedFrame,
+   // nsContextMenu.contentData). A second showing re-enters the constructor
+   // without contentData → ownerDoc is undefined (console TypeError).
+   FirePopupEvent(eXULPopupShown);
+-  for (NativeMenu::Observer* o : mObservers.Clone()) {
+-    o->OnNativeMenuOpened();
+-  }
++  OnOpened();
+ 
+   nsPresContext* pc = aClickedFrame->PresContext();
+   LayoutDeviceIntPoint devPos =
+@@ -360,9 +354,7 @@ void NativeMenuQt::OnAboutToHide() {
+   mPendingActivation = nullptr;
+   FirePopupEvent(eXULPopupHiding);
+   FirePopupEvent(eXULPopupHidden);
+-  for (NativeMenu::Observer* o : mObservers.Clone()) {
+-    o->OnNativeMenuClosed();
+-  }
++  OnClosed();
+ }
+ 
+ void NativeMenuQt::ActivateItem(dom::Element*, Modifiers, int16_t,
+diff --git a/widget/qt/NativeMenuQt.h b/widget/qt/NativeMenuQt.h
+index 47d9b3434565..030c0859ccc5 100644
+--- a/widget/qt/NativeMenuQt.h
++++ b/widget/qt/NativeMenuQt.h
+@@ -37,12 +37,6 @@ class NativeMenuQt final : public NativeMenu {
+   void OpenSubmenu(dom::Element* aMenuElement) override;
+   void CloseSubmenu(dom::Element* aMenuElement) override;
+   RefPtr<dom::Element> Element() override;
+-  void AddObserver(NativeMenu::Observer* aObserver) override {
+-    mObservers.AppendElement(aObserver);
+-  }
+-  void RemoveObserver(NativeMenu::Observer* aObserver) override {
+-    mObservers.RemoveElement(aObserver);
+-  }
+ 
+   // Called from QAction::triggered (same translation unit / friend PopulateMenu).
+   void OnItemTriggered(dom::Element* aItem);
+@@ -61,7 +55,6 @@ class NativeMenuQt final : public NativeMenu {
+   mozilla::UniquePtr<QMenu> mMenu;
+   bool mShowing = false;
+   bool mHideCompletionQueued = false;
+-  nsTArray<NativeMenu::Observer*> mObservers;
+ };
+ 
+ }  // namespace widget
+-- 
+2.56.1
+

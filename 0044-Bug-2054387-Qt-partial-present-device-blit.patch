@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Sat, 28 Nov 2026 00:30:00 +0100
+Subject: [PATCH] Bug 2054387 - Qt: copy partial presents in device pixels.
+
+At DPR 1.5 the backing-store blit rounded a damage rect to DIP with
+lround and rounded it back with lround. Growing that rect by one device
+pixel on the right and the bottom changed the sampled source by (-1,-1)
+for every pixel inside it, so a playing video stepped one pixel while
+the page title and the chrome stayed. Copy the device rect 1:1 instead.
+The full-window expose path is unchanged.
+
+---
+diff -Naur a/widget/qt/QtCompositorWidget.cpp b/widget/qt/QtCompositorWidget.cpp
+--- a/widget/qt/QtCompositorWidget.cpp	2026-11-28 00:20:32.056465707 +0100
++++ b/widget/qt/QtCompositorWidget.cpp	2026-11-28 00:20:31.995041648 +0100
+@@ -282,6 +282,7 @@
+   // Convert layout-device damage to DIP window coords for QBackingStore.
+   const double dpr = std::max(1.0, mWidget->DevicePixelRatio());
+   QRegion damageDip;
++  QRegion deviceDamage;
+   const LayoutDeviceIntRect bounds = aDamage.GetBounds();
+   const bool fullFrame =
+       aDamage.IsEmpty() ||
+@@ -290,13 +291,20 @@
+   if (!fullFrame) {
+     for (auto iter = aDamage.RectIter(); !iter.Done(); iter.Next()) {
+       const LayoutDeviceIntRect& r = iter.Get();
+-      damageDip += QRect(int(std::lround(r.x / dpr)),
+-                         int(std::lround(r.y / dpr)),
+-                         int(std::lround(r.width / dpr)),
+-                         int(std::lround(r.height / dpr)));
++      if (r.IsEmpty()) {
++        continue;
++      }
++      deviceDamage += QRect(r.x, r.y, r.width, r.height);
++      // Outward integer DIP clip. beginPaint cannot take a fractional rect.
++      // The blit itself uses deviceDamage, not this rounded size.
++      const int x0 = int(std::floor(double(r.x) / dpr));
++      const int y0 = int(std::floor(double(r.y) / dpr));
++      const int x1 = int(std::ceil(double(r.XMost()) / dpr));
++      const int y1 = int(std::ceil(double(r.YMost()) / dpr));
++      damageDip += QRect(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+     }
+   }
+-  window->PresentImage(std::move(image), damageDip);
++  window->PresentImage(std::move(image), damageDip, deviceDamage);
+ }
+ 
+ LayoutDeviceIntSize QtCompositorWidget::GetClientSize() {
+diff -Naur a/widget/qt/QtPresentBlit.cpp b/widget/qt/QtPresentBlit.cpp
+--- a/widget/qt/QtPresentBlit.cpp	1970-01-01 01:00:00.000000000 +0100
++++ b/widget/qt/QtPresentBlit.cpp	2026-11-28 00:20:32.003041747 +0100
+@@ -0,0 +1,18 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "QtPresentBlit.h"
++
++namespace mozilla::widget {
++
++QtPresentBlit MakePartialPresentBlit(const QRect& aDevice, qreal aDpr) {
++  const qreal dpr = aDpr > 0.0 ? aDpr : qreal(1.0);
++  QtPresentBlit blit;
++  blit.mTarget = QRectF(aDevice.x() / dpr, aDevice.y() / dpr,
++                        aDevice.width() / dpr, aDevice.height() / dpr);
++  blit.mSource = QRectF(aDevice);
++  return blit;
++}
++
++}  // namespace mozilla::widget
+diff -Naur a/widget/qt/QtPresentBlit.h b/widget/qt/QtPresentBlit.h
+--- a/widget/qt/QtPresentBlit.h	1970-01-01 01:00:00.000000000 +0100
++++ b/widget/qt/QtPresentBlit.h	2026-11-28 00:20:32.007041795 +0100
+@@ -0,0 +1,27 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef widget_qt_QtPresentBlit_h
++#define widget_qt_QtPresentBlit_h
++
++#include <QRect>
++#include <QRectF>
++
++namespace mozilla::widget {
++
++// Partial-present blit. mTarget is in DIP for QPainter::drawImage. mSource
++// is the framebuffer rectangle in device pixels. This is the mapping
++// PaintLastFrameToBackingStore uses instead of lround(device/dpr) followed
++// by lround(dip*dpr). At DPR 1.5 those two roundings translate every pixel
++// in the rect when its width and height change by one device pixel.
++struct QtPresentBlit {
++  QRectF mTarget;
++  QRectF mSource;
++};
++
++QtPresentBlit MakePartialPresentBlit(const QRect& aDevice, qreal aDpr);
++
++}  // namespace mozilla::widget
++
++#endif
+diff -Naur a/widget/qt/QtWindowBridge.cpp b/widget/qt/QtWindowBridge.cpp
+--- a/widget/qt/QtWindowBridge.cpp	2026-11-28 00:20:32.057375188 +0100
++++ b/widget/qt/QtWindowBridge.cpp	2026-11-28 00:20:31.995041648 +0100
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "QtWindowBridge.h"
++#include "QtPresentBlit.h"
+ #include "nsWindow.h"
+ 
+ #include <cmath>
+@@ -66,7 +67,8 @@
+   }
+ }
+ 
+-void QtWindowBridge::PaintLastFrameToBackingStore(const QRegion& aDamageDip) {
++void QtWindowBridge::PaintLastFrameToBackingStore(
++    const QRegion& aDamageDip, const QRegion& aDeviceDamage) {
+   if (mHardwarePresent || mLastFrame.isNull() || !isExposed()) {
+     return;
+   }
+@@ -102,8 +104,24 @@
+     }
+     if (scaleMismatch) {
+       painter.drawImage(QRectF(0, 0, width(), height()), mLastFrame);
++    } else if (!aDeviceDamage.isEmpty()) {
++      // Copy device pixels 1:1. lround(x/dpr) then lround(dip*dpr) is not a
++      // stable mapping at fractional DPR: at 1.5, growing a damage rect by
++      // one device pixel on the right and the bottom changes the sampled
++      // source by (-1,-1) for every pixel inside the rect.
++      const QRect imageBounds(0, 0, mLastFrame.width(), mLastFrame.height());
++      for (const QRect& raw : aDeviceDamage) {
++        const QRect dev = raw.intersected(imageBounds);
++        if (dev.isEmpty()) {
++          continue;
++        }
++        const mozilla::widget::QtPresentBlit blit =
++            mozilla::widget::MakePartialPresentBlit(dev, dpr);
++        painter.drawImage(blit.mTarget, mLastFrame, blit.mSource);
++      }
+     } else {
+-      // 1:1 DIP: only redraw damaged rects (scrolling often dirty-bands).
++      // No device rects (full-window expose). This path is not the playing
++      // video; keep the previous full-widget blit.
+       for (const QRect& r : paintRegion) {
+         const QRect src(int(std::lround(r.x() * dpr)),
+                         int(std::lround(r.y() * dpr)),
+@@ -118,7 +136,8 @@
+   mBackingStoreValid = true;
+ }
+ 
+-void QtWindowBridge::PresentImage(QImage aImage, const QRegion& aDamageDip) {
++void QtWindowBridge::PresentImage(QImage aImage, const QRegion& aDamageDip,
++                                   const QRegion& aDeviceDamage) {
+   if (mHardwarePresent) {
+     // EGL SwapBuffers owns presentation for this window.
+     return;
+@@ -137,7 +156,7 @@
+     dpr = 1.0;
+   }
+   mLastFrame.setDevicePixelRatio(dpr);
+-  PaintLastFrameToBackingStore(aDamageDip);
++  PaintLastFrameToBackingStore(aDamageDip, aDeviceDamage);
+   // Drop pixel storage so SWGL ring buffers can be reused (backing store holds
+   // the painted result for subsequent expose flushes).
+   mLastFrame = QImage();
+diff -Naur a/widget/qt/QtWindowBridge.h b/widget/qt/QtWindowBridge.h
+--- a/widget/qt/QtWindowBridge.h	2026-11-28 00:20:32.057997776 +0100
++++ b/widget/qt/QtWindowBridge.h	2026-11-28 00:20:31.999041697 +0100
+@@ -36,9 +36,13 @@
+   // Present a premultiplied ARGB32 image into the window (main thread only).
+   // Takes ownership via move — callers should pass an owned QImage (or one
+   // that keeps its buffer alive via QImage cleanup function).
+-  // aDamageDip is in window device-independent pixels; empty = full window.
++  // aDamageDip is the outward DIP clip; empty = full window.
++  // aDeviceDamage is the original layout-device rects. When it is non-empty
++  // those pixels are copied 1:1. Independent lround of x/y/w/h is not used:
++  // at DPR 1.5 a 1px change in the device rect translates the whole blit.
+   // No-op when UsesHardwarePresent() (EGL SwapBuffers owns presentation).
+-  void PresentImage(QImage aImage, const QRegion& aDamageDip = QRegion());
++  void PresentImage(QImage aImage, const QRegion& aDamageDip = QRegion(),
++                    const QRegion& aDeviceDamage = QRegion());
+ 
+   // True after at least one PresentImage call (used to decide first expose).
+   bool HasPresentedFrame() const {
+@@ -70,7 +74,9 @@
+  private:
+   void EnsureBackingStore();
+   void FlushBackingStore();
+-  void PaintLastFrameToBackingStore(const QRegion& aDamageDip = QRegion());
++  void PaintLastFrameToBackingStore(
++      const QRegion& aDamageDip = QRegion(),
++      const QRegion& aDeviceDamage = QRegion());
+ 
+   nsWindow* mWidget;
+   mozilla::UniquePtr<QBackingStore> mBackingStore;
+diff -Naur a/widget/qt/moz.build b/widget/qt/moz.build
+--- a/widget/qt/moz.build	2026-11-28 00:20:32.058472982 +0100
++++ b/widget/qt/moz.build	2026-11-28 00:20:32.003041747 +0100
+@@ -67,6 +67,7 @@
+     "QtAppShellBridge.cpp",
+     "QtCompositorWidget.cpp",
+     "QtEglUtils.cpp",
++    "QtPresentBlit.cpp",
+     "QtTextEventDispatcherListener.cpp",
+     "QtWaylandVsyncSource.cpp",
+     "QtWindowBridge.cpp",
+diff -Naur a/widget/qt/tests/TestQtPresentBlit.cpp b/widget/qt/tests/TestQtPresentBlit.cpp
+--- a/widget/qt/tests/TestQtPresentBlit.cpp	1970-01-01 01:00:00.000000000 +0100
++++ b/widget/qt/tests/TestQtPresentBlit.cpp	2026-11-28 00:20:32.011041846 +0100
+@@ -0,0 +1,167 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Drives mozilla::widget::MakePartialPresentBlit, the function
++// PaintLastFrameToBackingStore calls for a partial present. The two rects
++// are the damage pair measured on a shaking frame at DPR 1.5.
++//
++// --pre-fix runs the removed lround(device/dpr) + lround(dip*dpr) pair
++// instead. That path is not shipped. It exists so the same assertion can
++// fail on the code this function replaced.
++
++#include "QtPresentBlit.h"
++
++#include <cmath>
++#include <iostream>
++#include <string>
++#include <vector>
++
++#include <QGuiApplication>
++#include <QImage>
++#include <QPainter>
++
++namespace {
++
++constexpr qreal kDpr = 1.5;
++// lround(1689 * 1.5), lround(1085 * 1.5): the captured window.
++constexpr int kWidth = 2534;
++constexpr int kHeight = 1628;
++
++const QRect kRectA(85, 229, 1721, 968);
++const QRect kRectB(85, 229, 1722, 969);
++
++QImage MakeFramebuffer() {
++  QImage image(kWidth, kHeight, QImage::Format_ARGB32);
++  for (int y = 0; y < kHeight; ++y) {
++    QRgb* row = reinterpret_cast<QRgb*>(image.scanLine(y));
++    for (int x = 0; x < kWidth; ++x) {
++      const int r = x & 255;
++      const int g = ((x >> 8) & 15) | (((y >> 8) & 15) << 4);
++      const int b = y & 255;
++      row[x] = qRgba(r, g, b, 255);
++    }
++  }
++  image.setDevicePixelRatio(kDpr);
++  return image;
++}
++
++// Previous partial-present mapping. Not called by the browser.
++QRect LegacyDip(const QRect& aDev) {
++  return QRect(int(std::lround(aDev.x() / kDpr)),
++               int(std::lround(aDev.y() / kDpr)),
++               int(std::lround(aDev.width() / kDpr)),
++               int(std::lround(aDev.height() / kDpr)));
++}
++
++QRect LegacySource(const QRect& aDip) {
++  return QRect(int(std::lround(aDip.x() * kDpr)),
++               int(std::lround(aDip.y() * kDpr)),
++               int(std::lround(aDip.width() * kDpr)),
++               int(std::lround(aDip.height() * kDpr)));
++}
++
++struct Shift {
++  int mDx = 0;
++  int mDy = 0;
++  bool mUniform = false;
++  int mSamples = 0;
++  std::string mDetail;
++};
++
++Shift Measure(const QImage& aDest, const QRect& aDev) {
++  Shift shift;
++  const QRect sample = aDev.adjusted(8, 8, -8, -8);
++  bool have = false;
++  for (int y = sample.top(); y < sample.bottom(); y += 48) {
++    for (int x = sample.left(); x < sample.right(); x += 48) {
++      const QRgb color = aDest.pixel(x, y);
++      if (qAlpha(color) == 0) {
++        shift.mDetail = "unpainted " + std::to_string(x) + "," +
++                        std::to_string(y);
++        return shift;
++      }
++      const int r = qRed(color);
++      const int g = qGreen(color);
++      const int b = qBlue(color);
++      const int sx = r | ((g & 15) << 8);
++      const int sy = b | ((g >> 4) << 8);
++      const int dx = x - sx;
++      const int dy = y - sy;
++      if (!have) {
++        shift.mDx = dx;
++        shift.mDy = dy;
++        have = true;
++      } else if (dx != shift.mDx || dy != shift.mDy) {
++        shift.mDetail = "mixed " + std::to_string(dx) + "," +
++                        std::to_string(dy) + " at " + std::to_string(x) + "," +
++                        std::to_string(y);
++        return shift;
++      }
++      shift.mSamples++;
++    }
++  }
++  shift.mUniform = have && shift.mSamples > 0;
++  return shift;
++}
++
++void PaintShipped(QImage* aDest, const QImage& aSrc, const QRect& aDev) {
++  aDest->fill(0);
++  QPainter painter(aDest);
++  painter.setCompositionMode(QPainter::CompositionMode_Source);
++  const mozilla::widget::QtPresentBlit blit =
++      mozilla::widget::MakePartialPresentBlit(aDev, kDpr);
++  painter.drawImage(blit.mTarget, aSrc, blit.mSource);
++}
++
++void PaintLegacy(QImage* aDest, const QImage& aSrc, const QRect& aDev) {
++  aDest->fill(0);
++  QPainter painter(aDest);
++  painter.setCompositionMode(QPainter::CompositionMode_Source);
++  const QRect dip = LegacyDip(aDev);
++  painter.drawImage(dip, aSrc, LegacySource(dip));
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  QGuiApplication app(argc, argv);
++  const bool preFix = argc > 1 && std::string(argv[1]) == "--pre-fix";
++  const QImage src = MakeFramebuffer();
++  QImage dest(kWidth, kHeight, QImage::Format_ARGB32);
++  dest.setDevicePixelRatio(kDpr);
++
++  bool ok = true;
++  for (const QRect& rect : {kRectA, kRectB}) {
++    if (preFix) {
++      PaintLegacy(&dest, src, rect);
++    } else {
++      PaintShipped(&dest, src, rect);
++    }
++    const Shift shift = Measure(dest, rect);
++    std::cout << "\nrect " << rect.x() << "," << rect.y() << " " << rect.width()
++              << "x" << rect.height() << " samples " << shift.mSamples
++              << " shift " << shift.mDx << "," << shift.mDy;
++    if (!shift.mDetail.empty()) {
++      std::cout << " " << shift.mDetail;
++    }
++    if (!shift.mUniform || shift.mDx != 0 || shift.mDy != 0) {
++      ok = false;
++      std::cout << " expected 0,0";
++    }
++  }
++  std::cout << "\n";
++  if (!preFix) {
++    std::cout << "called mozilla::widget::MakePartialPresentBlit\n";
++  } else {
++    std::cout << "called pre-fix lround pair, not MakePartialPresentBlit\n";
++  }
++  if (ok) {
++    std::cout << "test PartialPresentBlit_measured_rects ... ok\n";
++    std::cout << "test result: ok\n";
++    return 0;
++  }
++  std::cout << "test PartialPresentBlit_measured_rects ... FAILED\n";
++  std::cout << "test result: FAILED\n";
++  return 1;
++}

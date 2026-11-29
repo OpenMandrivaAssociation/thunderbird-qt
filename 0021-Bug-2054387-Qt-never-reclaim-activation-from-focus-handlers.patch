@@ -1,0 +1,331 @@
+From 10ce6e89d6111116d1c9ee26c4f1ab6cc4c17860 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:01:53 +0100
+Subject: [PATCH] Bug 2054387 - Qt: never reclaim activation from focus
+ handlers
+
+---
+ widget/qt/QtWindowBridge.cpp |   6 --
+ widget/qt/nsWindow.cpp       | 160 +++++++----------------------------
+ widget/qt/nsWindow.h         |  22 +----
+ 3 files changed, 35 insertions(+), 153 deletions(-)
+
+diff --git a/widget/qt/QtWindowBridge.cpp b/widget/qt/QtWindowBridge.cpp
+index 0334c31db50a..aff92a2b96f1 100644
+--- a/widget/qt/QtWindowBridge.cpp
++++ b/widget/qt/QtWindowBridge.cpp
+@@ -272,9 +272,6 @@ void QtWindowBridge::focusOutEvent(QFocusEvent* aEvent) {
+ 
+ void QtWindowBridge::keyPressEvent(QKeyEvent* aEvent) {
+   if (mWidget) {
+-    if (mWidget->ShouldAcceptActivate()) {
+-      mWidget->NoteUserInteraction();
+-    }
+     mWidget->OnKeyEvent(aEvent, true);
+   }
+   QWindow::keyPressEvent(aEvent);
+@@ -290,10 +287,7 @@ void QtWindowBridge::keyReleaseEvent(QKeyEvent* aEvent) {
+ void QtWindowBridge::mousePressEvent(QMouseEvent* aEvent) {
+   // Activate only windows that should own chrome focus. Popups, Media PiP and
+   // alerts must not steal activation (tab goes inactive, media pauses, etc.).
+-  // Do NOT schedule multi-delay reclaims here: that steals input for ~1s after
+-  // every click (close button, chrome buttons appear dead).
+   if (mWidget && mWidget->ShouldAcceptActivate()) {
+-    mWidget->NoteUserInteraction();
+     requestActivate();
+   }
+   if (mWidget) {
+diff --git a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+index 8719ace047a3..8fba48ec61be 100644
+--- a/widget/qt/nsWindow.cpp
++++ b/widget/qt/nsWindow.cpp
+@@ -484,24 +484,14 @@ void nsWindow::Show(bool aState) {
+         mIsAlert || isNoFocusPopup ||
+         (mAlwaysOnTop && mPiPType != PiPType::DocumentPiP);
+     if (noStealFocus && mTransientParentWidget) {
+-      mTransientParentWidget->NotePopupInteraction();
++      // Single parent reclaim only — no retries, no suppress timer.
+       mTransientParentWidget->ReclaimActivation();
+-      mTransientParentWidget->ScheduleReclaimActivationRetries();
++      mTransientParentWidget->ScheduleReclaimActivation();
+     } else if (!IsPopup() && !mIsAlert && ShouldAcceptActivate()) {
+-      // New dialogs / top-levels (TB system-integration after account Finish)
+-      // must raise on Wayland or they map behind; also keep the parent in the
+-      // app stack so closing the dialog does not leave the main window buried.
+-      NotePopupInteraction();
+-      if (mTransientParentWidget) {
+-        mTransientParentWidget->NotePopupInteraction();
+-        mTransientParentWidget->ReclaimActivation();
+-      }
++      // Dialog/top-level: raise this window only (not parent). Parent raise
++      // while a dialog maps fights focus and freezes input on KDE/Wayland.
+       ReclaimActivation();
+-      ScheduleReclaimActivationRetries();
+-      if (mTransientParentWidget) {
+-        // Dialog stays on top of parent; retries still re-raise this window.
+-        ScheduleReclaimActivation();
+-      }
++      ScheduleReclaimActivation();
+     }
+ #ifdef ACCESSIBILITY
+     if (a11y::ShouldA11yBeEnabled()) {
+@@ -512,25 +502,16 @@ void nsWindow::Show(bool aState) {
+     if (mWaylandVsyncSource) {
+       mWaylandVsyncSource->DisableVSyncSource();
+     }
+-    // Closing a no-focus popup, alert, or dialog (e.g. TB hamburger → Settings,
+-    // account-hub Finish, system-integration) is a common demotion trigger on
+-    // KDE/Wayland: focus goes null after unmap and the compositor lowers us.
++    // After popup/dialog unmap, re-activate parent once (deferred).
+     const bool isNoFocusPopup =
+         IsPopup() && mQtWindow &&
+         (mQtWindow->flags() & Qt::WindowDoesNotAcceptFocus);
+     const bool reclaimParentOnHide =
+         mTransientParentWidget &&
+         (isNoFocusPopup || mIsAlert || mWindowType == WindowType::Dialog);
+-    if (reclaimParentOnHide) {
+-      mTransientParentWidget->NotePopupInteraction();
+-      mTransientParentWidget->ReclaimActivation();
+-    }
+     mQtWindow->hide();
+     if (reclaimParentOnHide) {
+-      mTransientParentWidget->ScheduleReclaimActivationRetries();
+-    } else if (!IsPopup() && ShouldAcceptActivate()) {
+-      // Top-level hide is rare; if chrome remaps, reclaim after.
+-      NotePopupInteraction();
++      mTransientParentWidget->ScheduleReclaimActivation();
+     }
+   }
+ }
+@@ -854,9 +835,6 @@ void nsWindow::ReclaimActivation() {
+   if (!mQtWindow || mIsDestroyed || !mIsVisible || !ShouldAcceptActivate()) {
+     return;
+   }
+-  // raise() + requestActivate(): on KDE/Wayland, skipping Gecko's
+-  // WindowDeactivated is not enough — the compositor has already restacked
+-  // the surface behind other apps when a no-focus popup mapped/unmapped.
+   mQtWindow->raise();
+   mQtWindow->requestActivate();
+ }
+@@ -865,8 +843,6 @@ void nsWindow::ScheduleReclaimActivation() {
+   if (!mQtWindow || mIsDestroyed || !ShouldAcceptActivate()) {
+     return;
+   }
+-  // Run after the current Wayland configure/focus sequence so the token and
+-  // stacking update apply on top of the popup map/unmap.
+   QPointer<QtWindowBridge> weak = mQtWindow.get();
+   QTimer::singleShot(0, mQtWindow.get(), [weak]() {
+     if (!weak) {
+@@ -878,56 +854,6 @@ void nsWindow::ScheduleReclaimActivation() {
+   });
+ }
+ 
+-void nsWindow::ScheduleReclaimActivationRetries() {
+-  if (!mQtWindow || mIsDestroyed || !ShouldAcceptActivate()) {
+-    return;
+-  }
+-  // Only for dialog/popup map-unmap (not ordinary clicks). Keep the set
+-  // small so we do not thrash focus and block input delivery.
+-  QPointer<QtWindowBridge> weak = mQtWindow.get();
+-  for (int delayMs : {0, 100, 350}) {
+-    QTimer::singleShot(delayMs, mQtWindow.get(), [weak]() {
+-      if (!weak) {
+-        return;
+-      }
+-      if (nsWindow* w = weak->GetWidget()) {
+-        // Stop retrying once another of our windows holds focus, or this
+-        // window is no longer supposed to accept activation.
+-        if (QWindow* focused = QGuiApplication::focusWindow()) {
+-          if (focused != weak.data()) {
+-            auto* bridge = qobject_cast<QtWindowBridge*>(focused);
+-            if (bridge && bridge->GetWidget() &&
+-                bridge->GetWidget()->ShouldAcceptActivate()) {
+-              return;
+-            }
+-          }
+-        }
+-        w->ReclaimActivation();
+-      }
+-    });
+-  }
+-}
+-
+-void nsWindow::NoteUserInteraction() {
+-  // Short: only bridges the immediate focus-out after a click into chrome.
+-  const auto until =
+-      mozilla::TimeStamp::Now() + mozilla::TimeDuration::FromMilliseconds(400);
+-  if (mIgnoreDeactivationUntil.IsNull() || mIgnoreDeactivationUntil < until) {
+-    mIgnoreDeactivationUntil = until;
+-  }
+-}
+-
+-void nsWindow::NoteChromeLifecycle() {
+-  // Longer: popup/dialog show-hide and idle-opened dialogs (TB Finish).
+-  mIgnoreDeactivationUntil =
+-      mozilla::TimeStamp::Now() + mozilla::TimeDuration::FromMilliseconds(1200);
+-}
+-
+-bool nsWindow::ShouldSuppressDeactivation() const {
+-  return !mIgnoreDeactivationUntil.IsNull() &&
+-         mozilla::TimeStamp::Now() < mIgnoreDeactivationUntil;
+-}
+-
+ bool nsWindow::HasVisibleTransientChild(const nsWindow* aOther) const {
+   return aOther && aOther->mTransientParentWidget == this && aOther->mIsVisible;
+ }
+@@ -2008,59 +1934,42 @@ void nsWindow::OnFocus(bool aFocus) {
+   // matches :-moz-window-inactive.
+   if (IsPopup()) {
+     if (aFocus && mTransientParentWidget) {
+-      // Keep the parent browser marked active while the popup is focused
+-      // (menus that accept focus for keyboard navigation).
+-      mTransientParentWidget->NotePopupInteraction();
++      // Keep parent marked active for Gecko; do NOT requestActivate (loops).
+       mTransientParentWidget->DispatchActivateEvent(true);
+-      mTransientParentWidget->ReclaimActivation();
+     }
+     return;
+   }
+ 
+   if (!aFocus) {
+-    auto keepActiveAndReclaim = [this]() {
+-      // Skipping WindowDeactivated alone leaves the surface demoted on KWin;
+-      // reclaim once (+ next tick). Multi-retries here eat subsequent clicks.
+-      NoteChromeLifecycle();
+-      ReclaimActivation();
+-      ScheduleReclaimActivation();
+-    };
+-
+-    // Focus moved to one of our transient children (popup or dialog) —
+-    // do not demote the parent chrome window out of the app stack.
++    // Focus moved to one of our popups — do not deactivate the browser.
++    // Important: only skip Gecko deactivation. Never raise/requestActivate
++    // from here: on Wayland focusWindow() is often null and reclaim loops
++    // forever, freezing all input (TB after account-hub Finish).
+     if (QWindow* focused = QGuiApplication::focusWindow()) {
+       if (auto* bridge = qobject_cast<QtWindowBridge*>(focused)) {
+         if (nsWindow* w = bridge->GetWidget()) {
+-          if (HasVisibleTransientChild(w) ||
+-              (w->mTransientParentWidget == this)) {
+-            // Parent stays Gecko-active for popups; dialogs own focus but
+-            // parent must not fall behind other apps.
+-            if (w->IsPopup()) {
+-              keepActiveAndReclaim();
+-              return;
+-            }
+-            NoteChromeLifecycle();
+-            // Dialog owns focus; do not spam reclaim (blocks input).
++          if (w->IsPopup() && w->mTransientParentWidget == this) {
+             return;
+           }
+-          // Focus moved to another of our top-level windows (not our child).
+-          if (w != this && w->ShouldAcceptActivate()) {
+-            NoteUserInteraction();
++          // Child dialog owns focus; leave parent Gecko-active state alone
++          // for a11y/chrome styling only when it is a popup (above). Dialogs
++          // should deactivate the parent normally.
++        }
++      }
++    } else if (HasAnyVisibleTransientChild()) {
++      // No-focus popup visible (WindowDoesNotAcceptFocus): keep chrome active.
++      for (QWindow* win : QGuiApplication::allWindows()) {
++        auto* bridge = qobject_cast<QtWindowBridge*>(win);
++        if (!bridge || !win->isVisible()) {
++          continue;
++        }
++        if (nsWindow* w = bridge->GetWidget()) {
++          if (w->IsPopup() && w->mTransientParentWidget == this) {
+             return;
+           }
+         }
+       }
+-    } else {
+-      // No Qt focus window: no-focus popup, HTML <dialog> close, or Wayland
+-      // restack between our surfaces. Keep active while children exist or
+-      // recent user interaction (TB Finish → system integration).
+-      if (HasAnyVisibleTransientChild() || ShouldSuppressDeactivation()) {
+-        keepActiveAndReclaim();
+-        return;
+-      }
+     }
+-  } else {
+-    // Gained focus already implies activation; avoid extra raise() spam.
+   }
+ 
+   DispatchActivateEvent(aFocus);
+@@ -2077,25 +1986,18 @@ void nsWindow::OnFocus(bool aFocus) {
+ }
+ 
+ void nsWindow::OnWindowActivation(bool aActive) {
+-  // Activation (stacking / xdg_activation) is distinct from keyboard focus on
+-  // Wayland. A no-focus popup or late dialog open can leave us deactivated
+-  // without a useful focusWindow(); reclaim while we still own the interaction.
++  // Track activation for Gecko only. Do not raise/requestActivate here —
++  // that races the compositor and freezes input (see OnFocus).
+   if (IsPopup() || mIsAlert || !ShouldAcceptActivate()) {
+     return;
+   }
+   if (aActive) {
+     DispatchActivateEvent(true);
+-    return;
+-  }
+-  // Demotion during chrome lifecycle (popup/dialog): reclaim lightly.
+-  // Never multi-retry from here — that fights the user and freezes input.
+-  if (ShouldSuppressDeactivation() || HasAnyVisibleTransientChild()) {
+-    ReclaimActivation();
+-    ScheduleReclaimActivation();
+-    return;
+   }
++  // On deactivate: let OnFocus(false) decide whether to DispatchDeactivate.
+ }
+ 
++
+ static Modifiers QtModifiers(Qt::KeyboardModifiers aMods) {
+   Modifiers mods = MODIFIER_NONE;
+   if (aMods & Qt::ShiftModifier) {
+diff --git a/widget/qt/nsWindow.h b/widget/qt/nsWindow.h
+index 4f92f6752054..e90ce87fa09c 100644
+--- a/widget/qt/nsWindow.h
++++ b/widget/qt/nsWindow.h
+@@ -112,24 +112,13 @@ class nsWindow final : public nsIWidget {
+   // True when this window may become the active chrome window (not PiP/alert).
+   bool ShouldAcceptActivate() const;
+ 
+-  // Raise + requestActivate for chrome windows. Used when no-focus popups
+-  // (app menus, doorhangers) would otherwise leave the parent demoted on
+-  // KDE/Wayland after the popup maps or unmaps.
++  // One-shot raise+requestActivate. Only from Show/Hide of chrome popups
++  // or dialogs — never from focus/activation handlers (that loops on Wayland
++  // and freezes all input).
+   void ReclaimActivation();
+-  // Same, deferred to the next event-loop turn (after Wayland map/unmap).
+   void ScheduleReclaimActivation();
+-  // A few delayed reclaims only for chrome lifecycle (dialog/popup map), not
+-  // for ordinary clicks (retries thrash focus and eat input).
+-  void ScheduleReclaimActivationRetries();
+-  // Brief suppress after user input; longer only for popup/dialog lifecycle.
+-  void NoteUserInteraction();
+-  void NoteChromeLifecycle();
+-  // Back-compat alias used by older call sites in this series.
+-  void NotePopupInteraction() { NoteChromeLifecycle(); }
+-  bool ShouldSuppressDeactivation() const;
+-  // True if `aOther` is a visible transient child of this window.
++  // True if aOther is a visible transient child of this window.
+   bool HasVisibleTransientChild(const nsWindow* aOther) const;
+-  // True if any of our QWindows is a visible transient child of this.
+   bool HasAnyVisibleTransientChild() const;
+ 
+   void OnExpose();
+@@ -270,9 +259,6 @@ class nsWindow final : public nsIWidget {
+   int32_t mClickCount = 0;
+   LayoutDeviceIntPoint mLastClickPoint;
+   mozilla::TimeStamp mLastClickTime;
+-  // While set in the future, focus/activation loss from no-focus popups
+-  // (TB app menu → Settings, doorhangers) must not demote this chrome window.
+-  mozilla::TimeStamp mIgnoreDeactivationUntil;
+ 
+ #ifdef ACCESSIBILITY
+   RefPtr<mozilla::a11y::LocalAccessible> mRootAccessible;
+-- 
+2.56.1
+

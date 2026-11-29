@@ -1,0 +1,81 @@
+From daa5f8864c961fb902ee86f1a68f667c2956a51d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 08:26:52 +0100
+Subject: [PATCH] Bug 2054387 - Qt: build BufferSurface with the shared DMABuf
+ code.
+
+Firefox 160 made DMABufSurface inherit BufferSurface. The Qt toolkit
+compiles that DMABuf core, so export BufferSurface and SHMBufSurface
+and compile BufferSurface.cpp. Wayland-only methods stay behind
+MOZ_WAYLAND. SupportsDirectComposition checks the Qt platform name
+instead of GdkIsWaylandDisplay, which is not declared in a Qt build.
+---
+ widget/gtk/BufferSurface.cpp | 22 ++++++++++++++++++++--
+ widget/qt/moz.build          |  6 ++++++
+ 2 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/widget/qt/moz.build b/widget/qt/moz.build
+index 2b88b20c9812..8c0fb2a30ef1 100644
+--- a/widget/qt/moz.build
++++ b/widget/qt/moz.build
+@@ -21,9 +21,14 @@ EXPORTS.mozilla += [
+ 
+ EXPORTS.mozilla.widget += [
+     # Shared Linux DMABuf helpers (sources live under widget/gtk).
++    # Firefox 160 moved the common surface base into BufferSurface.
++    # DMABufSurface inherits it, and SHMBufSurface.h is included by
++    # DMABufSurface.cpp. Wayland-only callers stay behind MOZ_WAYLAND.
++    "../gtk/BufferSurface.h",
+     "../gtk/DMABufDevice.h",
+     "../gtk/DMABufFormats.h",
+     "../gtk/DMABufSurface.h",
++    "../gtk/SHMBufSurface.h",
+     "../gtk/va_drmcommon.h",
+     "CompositorWidgetChild.h",
+     "CompositorWidgetParent.h",
+@@ -34,6 +39,7 @@ EXPORTS.mozilla.widget += [
+ 
+ UNIFIED_SOURCES += [
+     # Shared DMABuf (toolkit-neutral core; Wayland extras gated in-source).
++    "../gtk/BufferSurface.cpp",
+     "../gtk/DMABufDevice.cpp",
+     "../gtk/DMABufFormats.cpp",
+     "../gtk/DMABufSurface.cpp",
+diff --git a/widget/gtk/BufferSurface.cpp b/widget/gtk/BufferSurface.cpp
+--- a/widget/gtk/BufferSurface.cpp
++++ b/widget/gtk/BufferSurface.cpp
+@@ -19,6 +19,11 @@
+ #include "ScopedGLHelpers.h"
+ #include "mozilla/widget/DMABufDevice.h"
++#ifdef MOZ_WIDGET_GTK
++#  include "WidgetUtilsGtk.h"
++#elif defined(MOZ_WIDGET_QT)
++#  include <QGuiApplication>
++#endif
+ 
+ using namespace mozilla;
+ using namespace mozilla::widget;
+ using namespace mozilla::gfx;
+@@ -124,4 +129,17 @@ void BufferSurface::ReleaseTextures() {
+ bool BufferSurface::SupportsDirectComposition() {
+-  return GdkIsWaylandDisplay() &&
+-         GetGlobalDMABufFormats()->SupportsDirectComposition(GetFormat());
++  // Direct composition is the Wayland dmabuf path. The GTK helper needs GDK,
++  // which the Qt toolkit does not link.
++#if defined(MOZ_WIDGET_GTK)
++  if (!GdkIsWaylandDisplay()) {
++    return false;
++  }
++#elif defined(MOZ_WIDGET_QT)
++  if (!QGuiApplication::platformName().contains(QLatin1String("wayland"),
++                                                Qt::CaseInsensitive)) {
++    return false;
++  }
++#else
++  return false;
++#endif
++  return GetGlobalDMABufFormats()->SupportsDirectComposition(GetFormat());
+ }
+-- 
+2.56.1
+

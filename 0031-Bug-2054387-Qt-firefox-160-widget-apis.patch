@@ -1,0 +1,173 @@
+From a312c49e7bebf8a4151bc2ce3cf8707f0410209f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 09:23:29 +0100
+Subject: [PATCH] Bug 2054387 - Qt: follow Firefox 160 widget APIs and provide
+ drmGetDevice.
+
+Screen now takes SDR and HDR brightness, gfxFontStyle uses width, and
+BorderStyle no longer has Close. IsValidImageUrl was removed, so MPRIS
+keeps the http(s) check locally. The YCbCr DMABuf blit is built for Qt,
+and mozdrm.cpp provides drmGetDevice the way the GTK Vulkan build does.
+---
+ gfx/gl/GLBlitHelper.cpp           |  2 +-
+ gfx/gl/GLBlitHelper.h             |  4 ++--
+ media/ffvpx/libavutil/moz.build   | 11 +++++++++++
+ widget/qt/DBusMenuBar.cpp         |  2 +-
+ widget/qt/MPRISServiceHandler.cpp |  7 +++++++
+ widget/qt/ScreenHelperQt.cpp      |  6 ++++--
+ widget/qt/nsLookAndFeel.cpp       |  4 ++--
+ widget/qt/nsWindow.cpp            |  3 +--
+ 8 files changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/gfx/gl/GLBlitHelper.cpp b/gfx/gl/GLBlitHelper.cpp
+index 4d0fba52c3af..8004356d7ddd 100644
+--- a/gfx/gl/GLBlitHelper.cpp
++++ b/gfx/gl/GLBlitHelper.cpp
+@@ -1801,7 +1801,7 @@ bool GLBlitHelper::Blit(DMABufSurface* surface, const gfx::IntRect& destRect,
+ }
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ bool GLBlitHelper::BlitYCbCrTexturesToDMABuf(BufferSurface* aSource,
+                                              DMABufSurface* aDest) {
+   if (aSource->GetTextureCount() != 3) {
+diff --git a/gfx/gl/GLBlitHelper.h b/gfx/gl/GLBlitHelper.h
+index 631c29c93b26..922ebb40628a 100644
+--- a/gfx/gl/GLBlitHelper.h
++++ b/gfx/gl/GLBlitHelper.h
+@@ -45,7 +45,7 @@ class MacIOSurface;
+ #  include "mozilla/java/GeckoSurfaceTextureWrappers.h"
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ class BufferSurface;
+ #endif
+ #if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+@@ -282,7 +282,7 @@ class GLBlitHelper final {
+             Maybe<gfxAlphaType> convertAlpha = {},
+             gfx::SurfaceFormat aDestFormat = gfx::SurfaceFormat::UNKNOWN) const;
+ #endif
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   bool BlitYCbCrTexturesToDMABuf(BufferSurface* aSource, DMABufSurface* aDest);
+ #endif
+ 
+diff --git a/media/ffvpx/libavutil/moz.build b/media/ffvpx/libavutil/moz.build
+index 4ba4e1fc0e87..f18294e4bfff 100644
+--- a/media/ffvpx/libavutil/moz.build
++++ b/media/ffvpx/libavutil/moz.build
+@@ -92,6 +92,17 @@ if not CONFIG['MOZ_FFVPX_AUDIOONLY']:
+                 '/third_party/drm/drm/include',
+                 '/third_party/drm/drm/include/libdrm',
+             ]
++        # hwcontext_vulkan.c calls drmGetDevice/drmFreeDevice. GTK provides
++        # those symbols from mozdrm.cpp, which dlopens system libdrm. Qt
++        # enables Vulkan video without the VAAPI objects, so build the same
++        # shim instead of linking -ldrm into libmozavutil.
++        if CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++            SOURCES += [
++                '/third_party/drm/libdrm/mozdrm.cpp',
++            ]
++            if CONFIG['MOZ_SYSTEM_LIBDRM']:
++                SOURCES['/third_party/drm/libdrm/mozdrm.cpp'].flags += CONFIG['MOZ_LIBDRM_CFLAGS']
++            USE_LIBS += ['nspr']
+     if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+         LOCAL_INCLUDES += ['/media/mozva']
+         SOURCES += [
+diff --git a/widget/qt/DBusMenuBar.cpp b/widget/qt/DBusMenuBar.cpp
+index ac250ba32cfc..dc77545826d0 100644
+--- a/widget/qt/DBusMenuBar.cpp
++++ b/widget/qt/DBusMenuBar.cpp
+@@ -93,7 +93,7 @@ static MOZ_CAN_RUN_SCRIPT void ActivateItem(dom::Element& aElement) {
+       bool newValue = !*checked;
+       if (newValue) {
+         aElement.SetAttr(kNameSpaceID_None, nsGkAtoms::checked, u"true"_ns,
+-                         true);
++                         true, dom::IsKnownNewAttr::No);
+       } else {
+         aElement.UnsetAttr(kNameSpaceID_None, nsGkAtoms::checked, true);
+       }
+diff --git a/widget/qt/MPRISServiceHandler.cpp b/widget/qt/MPRISServiceHandler.cpp
+index 8b1f1121a34b..8efb076c1527 100644
+--- a/widget/qt/MPRISServiceHandler.cpp
++++ b/widget/qt/MPRISServiceHandler.cpp
+@@ -54,6 +54,13 @@ static constexpr char kTrackPath[] = "/org/mpris/MediaPlayer2/firefox";
+ // Unique filenames avoid desktop-shell caching of stale album art (see GTK).
+ static uint32_t gImageNumber = 0;
+ 
++// Firefox 160 removed dom::IsValidImageUrl. MPRIS still publishes only
++// remote http(s) artwork URLs; local art is a file:// path we write ourselves.
++static bool IsValidImageUrl(const nsAString& aUrl) {
++  return StringBeginsWith(aUrl, u"http://"_ns) ||
++         StringBeginsWith(aUrl, u"https://"_ns);
++}
++
+ static bool QtIsRunningUnderFlatpak() {
+   // Match GTK: presence of /.flatpak-info in the sandbox root.
+   return access("/.flatpak-info", F_OK) == 0;
+diff --git a/widget/qt/ScreenHelperQt.cpp b/widget/qt/ScreenHelperQt.cpp
+index 60160829d140..a9319cc07821 100644
+--- a/widget/qt/ScreenHelperQt.cpp
++++ b/widget/qt/ScreenHelperQt.cpp
+@@ -192,16 +192,18 @@ void ScreenHelperQt::RefreshScreens() {
+       refreshRate = mHz;
+     }
+ 
++    // Qt does not report HDR metadata. 80 nits matches the SDR default used
++    // by the GTK and Windows screen helpers.
+     screens.AppendElement(MakeRefPtr<Screen>(
+         rect, avail, 24, 24, uint32_t(refreshRate), contentsScale, cssScale,
+-        dpi, Screen::IsPseudoDisplay::No, Screen::IsHDR::No));
++        dpi, Screen::IsPseudoDisplay::No, Screen::IsHDR::No, 80.0f, 80.0f));
+   }
+   if (screens.IsEmpty()) {
+     LayoutDeviceIntRect rect(0, 0, 1920, 1080);
+     screens.AppendElement(MakeRefPtr<Screen>(
+         rect, rect, 24, 24, 0, DesktopToLayoutDeviceScale(1.0),
+         CSSToLayoutDeviceScale(1.0), 96.0f, Screen::IsPseudoDisplay::No,
+-        Screen::IsHDR::No));
++        Screen::IsHDR::No, 80.0f, 80.0f));
+   }
+   ScreenManager::Refresh(std::move(screens));
+ }
+diff --git a/widget/qt/nsLookAndFeel.cpp b/widget/qt/nsLookAndFeel.cpp
+index 4f61931e7012..3ff334daa7f5 100644
+--- a/widget/qt/nsLookAndFeel.cpp
++++ b/widget/qt/nsLookAndFeel.cpp
+@@ -226,7 +226,7 @@ static void FillFontFromQFont(const QFont& aFont, nsString& aFontName,
+   // Qt6 font weights are 1–1000 (Normal = 400).
+   const int weight = static_cast<int>(aFont.weight());
+   aStyle.weight = FontWeight::FromInt(std::clamp(weight, 1, 1000));
+-  aStyle.stretch = FontStretch::NORMAL;
++  aStyle.width = FontWidth::NORMAL;
+   aStyle.systemFont = true;
+ }
+ 
+@@ -892,7 +892,7 @@ bool nsLookAndFeel::NativeGetFont(FontID aID, nsString& aFontName,
+     aStyle.size = 12.0;
+     aStyle.style = FontSlantStyle::NORMAL;
+     aStyle.weight = FontWeight::NORMAL;
+-    aStyle.stretch = FontStretch::NORMAL;
++    aStyle.width = FontWidth::NORMAL;
+     aStyle.systemFont = true;
+     return true;
+   }
+diff --git a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+index f80b695038c7..1f1eb412f1f2 100644
+--- a/widget/qt/nsWindow.cpp
++++ b/widget/qt/nsWindow.cpp
+@@ -1086,8 +1086,7 @@ void nsWindow::ApplyWindowDecoration(BorderStyle aStyle) {
+       (aStyle == BorderStyle::Default || aStyle == BorderStyle::All ||
+        !!(aStyle & (BorderStyle::Title | BorderStyle::Border |
+                     BorderStyle::ResizeH | BorderStyle::Menu |
+-                    BorderStyle::Minimize | BorderStyle::Maximize |
+-                    BorderStyle::Close)));
++                    BorderStyle::Minimize | BorderStyle::Maximize)));
+ 
+   if (wantFrame) {
+     flags &= ~Qt::FramelessWindowHint;
+-- 
+2.56.1
+

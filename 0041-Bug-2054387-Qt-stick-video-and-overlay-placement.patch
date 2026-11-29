@@ -1,0 +1,477 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Wed, 25 Nov 2026 03:54:29 +0100
+Subject: [PATCH] Bug 2054387 - Qt: stick video and overlay placement.
+
+The page around the player stayed put. The video and the controls drawn
+on it still stepped by one pixel.
+
+The draw thread rounds a compositor tile with no snap memory, so a
+promoted video's device rect flipped even when frame build had a stable
+pixel for it. Store that rect on the tile. The slice clip passed to the
+underlay was a second, raw round; use the same sticky clip the picture
+tiles already use. An indirect quad nearest-rounds its coverage rect as
+the render-task origin, which moves a control bitmap inside a stable
+tile; hysteresis that rect on its own slot so it does not overwrite the
+primitive's edge slots.
+
+The 0.05 device-px band and the 1/128 quantum are unchanged. A wobble
+inside the band sticks, a real move past it still steps one pixel, and
+the first frame with no history still rounds half-away.
+
+--- a/gfx/wr/webrender/src/spatial_node.rs
++++ b/gfx/wr/webrender/src/spatial_node.rs
+@@ -312,9 +312,12 @@
+ /// this map exists to keep, so an overflow clears the map instead.
+ const DEVICE_SNAP_SLOT_CAP: usize = 262_144;
+ 
+-/// Slot identities. Rect and composite tags are multiplied by 4 and added to
+-/// the edge index (0 min-x, 1 min-y, 2 max-x, 3 max-y), so those products must
+-/// not collide with a scalar tag. Glyph axes use `SNAP_TAG_GLYPH` and +1.
++/// Slot identities. Rect, composite, overlay and surface tags are multiplied
++/// by 4 and added to the edge index (0 min-x, 1 min-y, 2 max-x, 3 max-y), so
++/// those products must not collide with a scalar tag. Glyph axes use
++/// `SNAP_TAG_GLYPH` and +1 (12). Overlay and surface stay off `SNAP_TAG_RECT`:
++/// a coverage rect and a primitive rect that differ by more than one pixel
++/// would overwrite each other's slot, and hysteresis would never engage.
+ pub(crate) const SNAP_TAG_REF_ORIGIN: u32 = 1;
+ pub(crate) const SNAP_TAG_PARENT_SCROLL: u32 = 2;
+ pub(crate) const SNAP_TAG_STICKY: u32 = 3;
+@@ -327,6 +330,10 @@
+ pub(crate) const SNAP_TAG_RECT: u32 = 10;
+ pub(crate) const SNAP_TAG_GLYPH: u32 = 11;
+ pub(crate) const SNAP_TAG_COMPOSITE: u32 = 13;
++/// Promoted video / overlay clip. Not the picture-cache slice clip.
++pub(crate) const SNAP_TAG_OVERLAY: u32 = 14;
++/// Indirect render-task coverage. Not the primitive's own edges.
++pub(crate) const SNAP_TAG_SURFACE: u32 = 15;
+ 
+ /// Identity of one snapped scalar. `group` is the scroll/pipeline hash. The
+ /// `i32`s are floors of a stable local position (or a child index), never the
+--- a/gfx/wr/webrender/src/quad.rs
++++ b/gfx/wr/webrender/src/quad.rs
+@@ -27,7 +27,8 @@
+ use crate::segment::EdgeMask;
+ use crate::space::SpaceMapper;
+ use crate::spatial_node::{
+-    bucket_coord, round_device_rect, snap_device_edge, snap_rect_edge_key, SNAP_TAG_RECT,
++    bucket_coord, round_device_rect_sticky, snap_device_edge, snap_rect_edge_key,
++    SNAP_TAG_RECT, SNAP_TAG_SURFACE,
+ };
+ use crate::spatial_tree::{CoordinateSpaceMapping, SpatialNodeIndex, SpatialTree};
+ use crate::transform::GpuTransformId;
+@@ -821,22 +822,45 @@
+         return;
+     }
+ 
+-    // Rounding is important here because clipped_surface_rect.min may be used as the origin
+-    // of render tasks. Fractional values would introduce fractional offsets in the render tasks.
+-    // Quantize first: a raw round flips an edge that lands a fraction of an ulp
+-    // on either side of n+0.5, which is where a 1px CSS border and a 3px
+-    // shadow offset sit at 1.5x.
+-    let mut clipped_surface_rect = round_device_rect(
++    // clipped_surface_rect.min is the origin of an indirect render task and
++    // the rect that task is composited at. A stateless round steps that whole
++    // bitmap by a pixel when an edge crosses n+0.5: an in-player control moves
++    // inside a tile that itself stayed put. The coverage rect must not share
++    // SNAP_TAG_RECT with the primitive edges. Those two device rects differ by
++    // more than a pixel when the clip cuts the primitive, and a larger step
++    // overwrites the slot instead of sticking. Anti-aliased edges stay on
++    // round_out, which flips at an integer, not at a half.
++    let (snap_group, stick) = spatial_tree
++        .get_spatial_node(transform.prim_spatial_node_index())
++        .device_snap_params();
++    let local = (
++        bucket_coord(local_bounds.min.x),
++        bucket_coord(local_bounds.min.y),
++        bucket_coord(local_bounds.max.x),
++        bucket_coord(local_bounds.max.y),
++    );
++    let mut clipped_surface_rect = round_device_rect_sticky(
+         &clips.coverage_rect()
+             .intersection_unchecked(&clips.surface_clip_rect()),
++        snap_group,
++        SNAP_TAG_SURFACE,
++        local,
++        stick,
+     );
+ 
+     if let Some(t) = transform.as_2d_scale_offset() {
+         let prim_surface_rect = t.map_rect(&local_bounds);
+         // Snap the rectangle to the pixel grid...
++        let snapped_prim = snap_selected_device_rect(
++            &prim_surface_rect,
++            round_edges,
++            &local_bounds,
++            snap_group,
++            stick,
++        );
+         let prim_surface_rect = round_edges.select(
+             // ... to the nearest pixel for non-antialiased edges.
+-            round_device_rect(&prim_surface_rect),
++            snapped_prim,
+             // ... conservatively for antialiased edges so that the AA
+             // is included.
+             prim_surface_rect.round_out()
+@@ -901,13 +925,26 @@
+                 transform, true, spatial_tree,
+             );
+             let mut scale = raster.scale;
++            let (snap_group, stick) = spatial_tree
++                .get_spatial_node(transform.prim_spatial_node_index())
++                .device_snap_params();
+             for segment in &raster.segments {
+                 let bounds = segment.bounds(&local_bounds);
+                 if bounds.is_empty() {
+                     continue;
+                 }
+-                let task_rect = round_device_rect(
++                let segment_local = (
++                    bucket_coord(bounds.min.x),
++                    bucket_coord(bounds.min.y),
++                    bucket_coord(bounds.max.x),
++                    bucket_coord(bounds.max.y),
++                );
++                let task_rect = round_device_rect_sticky(
+                     &transform.as_2d_scale_offset().unwrap().map_rect(&bounds),
++                    snap_group,
++                    SNAP_TAG_RECT,
++                    segment_local,
++                    stick,
+                 ).intersection_unchecked(&clipped_surface_rect);
+                 if task_rect.is_empty() {
+                     continue;
+@@ -1120,8 +1157,20 @@
+     let device_pattern_rect: DeviceRect = local_to_device.map_rect(local_pattern_rect);
+ 
+     let rounded_edges = !aa_flags;
++    let (snap_group, stick) = spatial_tree
++        .get_spatial_node(transform.prim_spatial_node_index())
++        .device_snap_params();
++    let snapped_bounds = snap_selected_device_rect(
++        &device_bounds,
++        rounded_edges,
++        local_bounds,
++        snap_group,
++        stick,
++    );
++    // Anti-aliased edges stay at the unrounded value, matching the previous
++    // select(). Non-antialiased edges keep the primitive's SNAP_TAG_RECT pixel.
+     device_bounds = rounded_edges.select(
+-        round_device_rect(&device_bounds),
++        snapped_bounds,
+         device_bounds,
+     ).intersection_unchecked(clipped_surface_rect);
+ 
+--- a/gfx/wr/webrender/src/tile_cache/mod.rs
++++ b/gfx/wr/webrender/src/tile_cache/mod.rs
+@@ -41,7 +41,9 @@
+ use crate::scene_building::SliceFlags;
+ use crate::space::{SpaceMapper, SpaceSnapper};
+ use crate::render_task_graph::RenderTaskId;
+-use crate::spatial_node::round_device_rect;
++use crate::spatial_node::{
++    bucket_coord, round_device_rect, round_device_rect_sticky, SNAP_TAG_OVERLAY,
++};
+ use crate::spatial_tree::{SpatialNodeIndex, SpatialTree};
+ use crate::surface::{SubpixelMode, SurfaceIndex, SurfaceInfo};
+ use crate::util::{ScaleOffset, MatrixHelpers, MaxRect};
+@@ -2140,7 +2142,26 @@
+             compositor_transform_index,
+         ).size();
+ 
+-        let clip_rect = device_clip_rect.round();
++        // The overlay clip is applied to the promoted surface every frame.
++        // A raw round steps it across n+0.5 independently of the page tiles.
++        // Key it by the picture-space clip, not by SNAP_TAG_RECT: this rect
++        // is not the primitive's quad edges.
++        let (snap_group, stick) = frame_context.spatial_tree
++            .get_spatial_node(prim_spatial_node_index)
++            .device_snap_params();
++        let clip_local = (
++            bucket_coord(prim_info.prim_clip_box.min.x),
++            bucket_coord(prim_info.prim_clip_box.min.y),
++            bucket_coord(prim_info.prim_clip_box.max.x),
++            bucket_coord(prim_info.prim_clip_box.max.y),
++        );
++        let clip_rect = round_device_rect_sticky(
++            &device_clip_rect,
++            snap_group,
++            SNAP_TAG_OVERLAY,
++            clip_local,
++            stick,
++        );
+ 
+         let mut compositor_clip_index = None;
+ 
+--- a/gfx/wr/webrender/src/frame_builder.rs
++++ b/gfx/wr/webrender/src/frame_builder.rs
+@@ -1187,17 +1187,14 @@
+                     // Tile cache instances are added to the composite config, rather than
+                     // directly added to batches. This allows them to be drawn with various
+                     // present modes during render, such as partial present etc.
++                    // Same sticky device grid picture tiles already use
++                    // (picture.rs). A raw round here put the video underlay
++                    // on a second grid, a pixel off the cached page.
+                     let tile_cache = &ctx.tile_caches[&slice_id];
+-                    let map_local_to_device = SpaceMapper::new_with_target(
+-                        ctx.root_spatial_node_index,
+-                        tile_cache.spatial_node_index,
+-                        ctx.screen_device_rect,
+-                        ctx.spatial_tree,
++                    let device_clip_rect = composite_state.get_device_rect(
++                        &tile_cache.local_clip_rect,
++                        tile_cache.transform_index,
+                     );
+-                    let device_clip_rect = map_local_to_device
+-                        .map(&tile_cache.local_clip_rect)
+-                        .expect("bug: unable to map clip rect")
+-                        .round();
+ 
+                     composite_state.push_surface(
+                         tile_cache,
+--- a/gfx/wr/webrender/src/composite.rs
++++ b/gfx/wr/webrender/src/composite.rs
+@@ -169,6 +169,16 @@
+     pub local_valid_rect: PictureRect,
+     pub local_dirty_rect: PictureRect,
+     pub device_clip_rect: DeviceRect,
++    /// Device rects snapped during frame build, while `DeviceSnapFrame` is
++    /// armed. The renderer thread has no snap memory: calling `get_device_rect`
++    /// there is a stateless round, so a promoted video steps by a pixel while
++    /// the page tiles stay. These are that build-time decision.
++    #[cfg_attr(feature = "replay", serde(default))]
++    pub snapped_device_rect: DeviceRect,
++    #[cfg_attr(feature = "replay", serde(default))]
++    pub snapped_valid_rect: DeviceRect,
++    #[cfg_attr(feature = "replay", serde(default))]
++    pub snapped_dirty_rect: DeviceRect,
+     pub z_id: ZBufferId,
+     pub kind: TileKind,
+     pub transform_index: CompositorTransformIndex,
+@@ -826,10 +836,12 @@
+ 
+     /// Calculate the device-space rect of a local compositor surface rect.
+     ///
+-    /// The draw compositor blits cached tiles at this rect. Quantize each edge
+-    /// before rounding so an edge an app-unit below n+0.5 (a CSS pixel times a
+-    /// fractional device scale lands on that tie) cannot flip the blit by a
+-    /// pixel against tiles that were not redrawn. Exact n+0.5 is unchanged.
++    /// Call this during frame build, while `DeviceSnapFrame` is armed, and
++    /// store the result on the tile. The draw thread has no snap memory, so
++    /// calling it again at blit time is a stateless round and a promoted
++    /// video steps by a pixel. Quantize each edge before rounding so an edge
++    /// an app-unit below n+0.5 cannot flip the blit against tiles that were
++    /// not redrawn. Exact n+0.5 is unchanged.
+     pub fn get_device_rect(
+         &self,
+         local_rect: &PictureRect,
+@@ -1025,6 +1037,9 @@
+ 
+         let surface = CompositeTileSurface::ExternalSurface { external_surface_index };
+         let local_rect = external_surface.local_surface_size.cast_unit().into();
++        // One rect: the external surface's valid and dirty rects are the
++        // whole surface. Computed here, on the frame-builder thread.
++        let snapped = self.get_device_rect(&local_rect, external_surface.transform_index);
+ 
+         let tile = CompositeTile {
+             kind: tile_kind(&surface, is_opaque),
+@@ -1033,6 +1048,9 @@
+             local_valid_rect: local_rect,
+             local_dirty_rect: local_rect,
+             device_clip_rect: clip_rect,
++            snapped_device_rect: snapped,
++            snapped_valid_rect: snapped,
++            snapped_dirty_rect: snapped,
+             z_id: external_surface.z_id,
+             transform_index: external_surface.transform_index,
+             clip_index,
+@@ -1060,10 +1078,8 @@
+             }
+         );
+ 
+-        let device_rect =
+-            self.get_device_rect(&local_rect, external_surface.transform_index);
+         self.descriptor.external_surfaces_rect =
+-            self.descriptor.external_surfaces_rect.union(&device_rect);
++            self.descriptor.external_surfaces_rect.union(&snapped);
+ 
+         self.tiles.push(tile);
+     }
+--- a/gfx/wr/webrender/src/picture.rs
++++ b/gfx/wr/webrender/src/picture.rs
+@@ -2114,15 +2114,34 @@
+                 sub_slice.alpha_tile_descriptors.push(descriptor);
+             }
+ 
++            let local_rect = tile.cached_surface.local_rect;
++            let local_valid_rect = tile.cached_surface.current_descriptor.local_valid_rect;
++            let local_dirty_rect = tile.cached_surface.local_dirty_rect;
++            let transform_index = tile_cache.transform_index;
++            // While DeviceSnapFrame is armed. The renderer blits these
++            // instead of rounding again with empty snap memory.
++            let snapped_device_rect = frame_state
++                .composite_state
++                .get_device_rect(&local_rect, transform_index);
++            let snapped_valid_rect = frame_state
++                .composite_state
++                .get_device_rect(&local_valid_rect, transform_index);
++            let snapped_dirty_rect = frame_state
++                .composite_state
++                .get_device_rect(&local_dirty_rect, transform_index);
++
+             let composite_tile = CompositeTile {
+                 kind: tile_kind(&surface, is_opaque),
+                 surface,
+-                local_rect: tile.cached_surface.local_rect,
+-                local_valid_rect: tile.cached_surface.current_descriptor.local_valid_rect,
+-                local_dirty_rect: tile.cached_surface.local_dirty_rect,
++                local_rect,
++                local_valid_rect,
++                local_dirty_rect,
+                 device_clip_rect,
++                snapped_device_rect,
++                snapped_valid_rect,
++                snapped_dirty_rect,
+                 z_id: tile.z_id,
+-                transform_index: tile_cache.transform_index,
++                transform_index,
+                 clip_index: tile_cache.compositor_clip,
+                 tile_id: Some(tile.id),
+             };
+--- a/gfx/wr/webrender/src/renderer/composite.rs
++++ b/gfx/wr/webrender/src/renderer/composite.rs
+@@ -275,7 +275,7 @@
+             let tile = &composite_state.tiles[item.key.tile_index];
+ 
+             let clip_rect = item.rectangle;
+-            let tile_rect = composite_state.get_device_rect(&tile.local_rect, tile.transform_index);
++            let tile_rect = tile.snapped_device_rect;
+             let transform = composite_state.get_device_transform(tile.transform_index);
+             let flip = (transform.scale.x < 0.0, transform.scale.y < 0.0);
+ 
+@@ -606,18 +606,12 @@
+                     continue;
+                 }
+ 
+-                let device_rect = composite_state.get_device_rect(
+-                    &tile.local_rect,
+-                    tile.transform_index,
+-                );
++                let device_rect = tile.snapped_device_rect;
+                 // Match the existing external-composite size restriction (too big).
+                 if device_rect.try_cast::<i16>().is_none() {
+                     continue;
+                 }
+-                let valid_rect = composite_state.get_device_rect(
+-                    &tile.local_valid_rect,
+-                    tile.transform_index,
+-                );
++                let valid_rect = tile.snapped_valid_rect;
+                 let mut visible_rect = device_rect
+                     .intersection_unchecked(&tile.device_clip_rect)
+                     .intersection_unchecked(&valid_rect)
+@@ -663,10 +657,7 @@
+         // NOTE: Tiles here are being iterated in front-to-back order by
+         //       z-id, due to the sort in composite_state.end_frame()
+         for (idx, tile) in composite_state.tiles.iter().enumerate() {
+-            let device_tile_box = composite_state.get_device_rect(
+-                &tile.local_rect,
+-                tile.transform_index
+-            );
++            let device_tile_box = tile.snapped_device_rect;
+ 
+             if layer_mode == LayerMode::Swapchains {
+                 match tile.tile_id {
+@@ -690,8 +681,7 @@
+             }
+ 
+             // Simple compositor needs the valid rect in device space to match clip rect
+-            let device_valid_rect = composite_state
+-                .get_device_rect(&tile.local_valid_rect, tile.transform_index);
++            let device_valid_rect = tile.snapped_valid_rect;
+ 
+             let rect = device_tile_box
+                 .intersection_unchecked(&tile.device_clip_rect)
+@@ -719,10 +709,7 @@
+                     // surfaces are not affected by the SDR YUV limit.
+                     disable_external_composite = true;
+                 }
+-                let transformed_rect = composite_state.get_device_rect(
+-                    &tile.local_rect,
+-                    tile.transform_index
+-                );
++                let transformed_rect = tile.snapped_device_rect;
+                 if let None = transformed_rect.try_cast::<i16>() {
+                     // Disable external composite when rect is big.
+                     disable_external_composite = true;
+@@ -815,10 +802,7 @@
+                         )
+                     }
+                     CompositorSurfaceUsage::External { .. } => {
+-                        let rect = composite_state.get_device_rect(
+-                            &tile.local_rect,
+-                            tile.transform_index
+-                        );
++                        let rect = tile.snapped_device_rect;
+ 
+                         let clip_rect = tile.device_clip_rect.to_i32();
+                         let is_opaque = tile.kind != TileKind::Alpha;
+@@ -1082,10 +1066,7 @@
+                         if tile_state.same_state(prev_tile_state) {
+                             // Case that tile is same state in previous frame and current frame.
+                             // Intersection of tile's dirty rect and tile's visible rects are actual dirty rects.
+-                            let dirty_rect = composite_state.get_device_rect(
+-                                &tile.local_dirty_rect,
+-                                tile.transform_index,
+-                            );
++                            let dirty_rect = tile.snapped_dirty_rect;
+                             for rect in tile_state.visible_rects.iter()  {
+                                 let visible_dirty_rect = rect.intersection(&dirty_rect);
+                                 if visible_dirty_rect.is_some() {
+@@ -1169,10 +1150,7 @@
+         // NOTE: Tiles here are being iterated in front-to-back order by
+         //       z-id, due to the sort in composite_state.end_frame()
+         for (idx, tile) in composite_state.tiles.iter().enumerate() {
+-            let device_tile_box = composite_state.get_device_rect(
+-                &tile.local_rect,
+-                tile.transform_index
+-            );
++            let device_tile_box = tile.snapped_device_rect;
+ 
+             // Determine a clip rect to apply to this tile, depending on what
+             // the partial present mode is.
+@@ -1182,8 +1160,7 @@
+             };
+ 
+             // Simple compositor needs the valid rect in device space to match clip rect
+-            let device_valid_rect = composite_state
+-                .get_device_rect(&tile.local_valid_rect, tile.transform_index);
++            let device_valid_rect = tile.snapped_valid_rect;
+ 
+             let rect = device_tile_box
+                 .intersection_unchecked(&tile.device_clip_rect)
+@@ -1505,8 +1482,7 @@
+                 // Work out how many dirty rects WR produced, and if that's more than
+                 // what the device supports.
+                 for tile in &composite_state.tiles {
+-                    let dirty_rect = composite_state
+-                        .get_device_rect(&tile.local_dirty_rect, tile.transform_index);
++                    let dirty_rect = tile.snapped_dirty_rect;
+ 
+                     // In pathological cases where a tile is extremely zoomed, it
+                     // may end up with device coords outside the range of an i32,
+--- a/gfx/wr/webrender/src/debugger.rs
++++ b/gfx/wr/webrender/src/debugger.rs
+@@ -588,10 +588,7 @@
+                 CompositorDebugTile {
+                     local_rect: tile.local_rect,
+                     clip_rect: tile.device_clip_rect,
+-                    device_rect: state.get_device_rect(
+-                        &tile.local_rect,
+-                        tile.transform_index,
+-                    ),
++                    device_rect: tile.snapped_device_rect,
+                     z_id: tile.z_id.0,
+                 }
+             })

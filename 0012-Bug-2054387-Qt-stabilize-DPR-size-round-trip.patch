@@ -1,0 +1,78 @@
+From 5822576f2f233912c782711146ff64d99af9d6a0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:01:34 +0100
+Subject: [PATCH] Bug 2054387 - Qt: stabilize device-pixel size under
+ fractional DPR
+
+---
+ widget/qt/nsWindow.cpp | 43 +++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+index cfd077e82960..09c9343886c5 100644
+--- a/widget/qt/nsWindow.cpp
++++ b/widget/qt/nsWindow.cpp
+@@ -1644,8 +1644,27 @@ void nsWindow::OnResize(int aWidth, int aHeight) {
+     dipW = mQtWindow->width();
+     dipH = mQtWindow->height();
+   }
+-  int w = std::max(1, int(std::lround(double(dipW) * dpr)));
+-  int h = std::max(1, int(std::lround(double(dipH) * dpr)));
++
++  // Under fractional DPR, lround(lround(dev/dpr)*dpr) is not idempotent and
++  // can oscillate by 1 device pixel. If Gecko's current bounds already map to
++  // the DIPs Qt reports, keep those device pixels (matches GTK stability and
++  // stops pages from "shaking" on reflow/compositor ticks).
++  auto dipsFromDev = [dpr](int32_t dev) {
++    return std::max(1, int(std::lround(double(dev) / dpr)));
++  };
++  int w;
++  int h;
++  if (mBounds.width > 0 && mBounds.height > 0 &&
++      dipsFromDev(mBounds.width) == std::max(1, dipW) &&
++      dipsFromDev(mBounds.height) == std::max(1, dipH)) {
++    w = mBounds.width;
++    h = mBounds.height;
++  } else {
++    w = std::max(1, int(std::lround(double(dipW) * dpr)));
++    h = std::max(1, int(std::lround(double(dipH) * dpr)));
++  }
++
++  const LayoutDeviceIntRect oldBounds = mBounds;
+ 
+   if (IsPopup()) {
+     // First xdg_popup map often configures a temporary smaller size. Trust the
+@@ -1671,15 +1690,25 @@ void nsWindow::OnResize(int aWidth, int aHeight) {
+     // Keep top-left in sync with the actual window (fullscreen repositions).
+     if (mQtWindow) {
+       const QPoint pos = mQtWindow->position();
+-      mBounds.MoveTo(int(std::lround(pos.x() * dpr)),
+-                     int(std::lround(pos.y() * dpr)));
++      const int curDipX = int(std::lround(double(oldBounds.x) / dpr));
++      const int curDipY = int(std::lround(double(oldBounds.y) / dpr));
++      if (curDipX == pos.x() && curDipY == pos.y()) {
++        mBounds.MoveTo(oldBounds.TopLeft());
++      } else {
++        mBounds.MoveTo(int(std::lround(pos.x() * dpr)),
++                       int(std::lround(pos.y() * dpr)));
++      }
+     }
+   }
+ 
+-  ResizeWaylandEglWindow(LayoutDeviceIntSize(w, h));
++  // Avoid re-entering layout/compositor when nothing actually changed.
++  if (mBounds.IsEqualEdges(oldBounds)) {
++    return;
++  }
++
++  ResizeWaylandEglWindow(mBounds.Size());
+   if (mCompositorWidgetDelegate) {
+-    mCompositorWidgetDelegate->NotifyClientSizeChanged(
+-        LayoutDeviceIntSize(w, h));
++    mCompositorWidgetDelegate->NotifyClientSizeChanged(mBounds.Size());
+   }
+   // Input-region margin is relative to the current window size.
+   if (mInputRegion.mMargin != 0 || mInputRegion.mFullyTransparent) {
+-- 
+2.56.1
+

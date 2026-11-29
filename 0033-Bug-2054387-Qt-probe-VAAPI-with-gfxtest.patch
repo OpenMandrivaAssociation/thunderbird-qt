@@ -1,0 +1,201 @@
+From 364293b382c11c54de0884e9bfbc952946ebb5d6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 12:29:13 +0100
+Subject: [PATCH] Bug 2054387 - Qt: probe VAAPI with gfxtest.
+
+Firefox 160 folded vaapitest into `gfxtest vaapi`. Build that program for Qt
+without the GLX probe, ship it, and pass the vaapi subcommand.
+---
+ browser/installer/package-manifest.in |  4 ++++
+ browser/moz.configure                 |  2 ++
+ toolkit/xre/gfxtest/gfxtest.cpp       |  8 ++++++++
+ toolkit/xre/gfxtest/moz.build         | 14 +++++++++-----
+ toolkit/xre/moz.build                 |  4 ++++
+ widget/qt/GfxInfo.cpp                 | 14 ++++++++++----
+ 6 files changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/browser/installer/package-manifest.in b/browser/installer/package-manifest.in
+index 04bd23515eb4..d3e3b1901ec0 100644
+--- a/browser/installer/package-manifest.in
++++ b/browser/installer/package-manifest.in
+@@ -127,6 +127,10 @@
+ @BINPATH@/@DLL_PREFIX@mozwayland@DLL_SUFFIX@
+ #endif
+ #endif
++#ifdef MOZ_WIDGET_QT
++; VA-API probe. The GLX probe and mozgtk stay in the GTK package.
++@BINPATH@/gfxtest
++#endif
+ 
+ ; We don't have a complete view of which dlls to expect when doing an artifact
+ ; build because we haven't run the relevant parts of configure, so we guess
+diff --git a/browser/moz.configure b/browser/moz.configure
+index 8979a2e4e8d9..8462cdb785c1 100644
+--- a/browser/moz.configure
++++ b/browser/moz.configure
+@@ -204,6 +204,8 @@ def package_manifest_defines(
+         defines.append("-DMOZ_LAYOUT_DEBUGGER=1")
+     if toolkit == "gtk":
+         defines.append("-DMOZ_GTK=1")
++    if toolkit == "qt":
++        defines.append("-DMOZ_WIDGET_QT=1")
+     if system_nspr:
+         defines.append("-DMOZ_SYSTEM_NSPR=1")
+     if system_nss:
+diff --git a/toolkit/xre/gfxtest/gfxtest.cpp b/toolkit/xre/gfxtest/gfxtest.cpp
+index 12866f126329..afa5d59aac88 100644
+--- a/toolkit/xre/gfxtest/gfxtest.cpp
++++ b/toolkit/xre/gfxtest/gfxtest.cpp
+@@ -15,7 +15,9 @@
+ #  include <gdk/gdk.h>
+ #endif
+ 
++#ifdef MOZ_WIDGET_GTK
+ int glxtest(bool aWayland, int aOutputFd);
++#endif
+ 
+ #ifdef MOZ_ENABLE_VAAPI
+ int vaapitest(const char* aDrmDevice);
+@@ -37,7 +39,9 @@ static void PrintUsage() {
+       "\n"
+       "Commands:\n"
+       "\n"
++#ifdef MOZ_WIDGET_GTK
+       "  glx [-f fd] [-w]          probe OpenGL/EGL capabilities\n"
++#endif
+ #ifdef MOZ_ENABLE_VAAPI
+       "  vaapi -d <drm_device>     probe VA-API video decode/encode\n"
+ #endif
+@@ -50,6 +54,7 @@ static void PrintUsage() {
+       "\n");
+ }
+ 
++#ifdef MOZ_WIDGET_GTK
+ static int RunGlx(int argc, char** argv) {
+   struct option longOptions[] = {{"help", no_argument, nullptr, 'h'},
+                                  {"fd", required_argument, nullptr, 'f'},
+@@ -82,6 +87,7 @@ static int RunGlx(int argc, char** argv) {
+   }
+   return glxtest(wayland, outputFd);
+ }
++#endif
+ 
+ #ifdef MOZ_ENABLE_VAAPI
+ static int RunVaapi(int argc, char** argv) {
+@@ -187,9 +193,11 @@ int main(int argc, char** argv) {
+   argc--;
+   argv++;
+   const char* cmd = argv[0];
++#ifdef MOZ_WIDGET_GTK
+   if (!strcmp(cmd, "glx")) {
+     return RunGlx(argc, argv);
+   }
++#endif
+ #ifdef MOZ_ENABLE_VAAPI
+   if (!strcmp(cmd, "vaapi")) {
+     return RunVaapi(argc, argv);
+diff --git a/toolkit/xre/gfxtest/moz.build b/toolkit/xre/gfxtest/moz.build
+index b935a03439f5..5f04393be7ae 100644
+--- a/toolkit/xre/gfxtest/moz.build
++++ b/toolkit/xre/gfxtest/moz.build
+@@ -8,9 +8,17 @@ with Files("**"):
+ Program("gfxtest")
+ SOURCES += [
+     "gfxtest.cpp",
+-    "glxtest.cpp",
+ ]
+ 
++# glxtest and the GTK/X11 libraries are the GLX probe. Qt only needs the
++# VA-API (and Vulkan) subcommands, which dlopen libva and libvulkan.
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++    SOURCES += ["glxtest.cpp"]
++    CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++    CXXFLAGS += CONFIG["MOZ_PANGO_CFLAGS"]
++    OS_LIBS += CONFIG["MOZ_X11_LIBS"]
++    OS_LIBS += CONFIG["MOZ_GTK3_LIBS"]
++
+ if CONFIG["MOZ_ENABLE_VAAPI"]:
+     SOURCES += ["vaapitest.cpp"]
+     USE_LIBS += ["mozva"]
+@@ -23,10 +31,6 @@ if CONFIG["MOZ_ENABLE_VULKAN_VIDEO"]:
+     SOURCES += ["vulkantest.cpp"]
+     LOCAL_INCLUDES += ["/third_party/khronos/vulkan-headers/include"]
+ 
+-CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
+-CXXFLAGS += CONFIG["MOZ_PANGO_CFLAGS"]
+-OS_LIBS += CONFIG["MOZ_X11_LIBS"]
+-OS_LIBS += CONFIG["MOZ_GTK3_LIBS"]
+ OS_LIBS += CONFIG["DL_LIBS"]
+ 
+ if CONFIG["MOZ_ASAN"] or CONFIG["MOZ_UBSAN"] or CONFIG["MOZ_TSAN"]:
+diff --git a/toolkit/xre/moz.build b/toolkit/xre/moz.build
+index 35febc9bffd4..08a2be2cca88 100644
+--- a/toolkit/xre/moz.build
++++ b/toolkit/xre/moz.build
+@@ -217,6 +217,10 @@ FINAL_LIBRARY = "xul"
+ 
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     DEFINES["USE_GLX_TEST"] = True
++
++# Qt uses the same gfxtest binary for `gfxtest vaapi`. Its moz.build leaves
++# out glxtest and the GTK libraries.
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "qt"):
+     DIRS += ["gfxtest"]
+ 
+ for var in (
+diff --git a/widget/qt/GfxInfo.cpp b/widget/qt/GfxInfo.cpp
+index 620ee2d48ea4..fcbdf5ad6075 100644
+--- a/widget/qt/GfxInfo.cpp
++++ b/widget/qt/GfxInfo.cpp
+@@ -50,7 +50,8 @@ constexpr int CODEC_HW_DEC_HEVC = 1 << 12;
+ constexpr int CODEC_HW_ENC_HEVC = 1 << 13;
+ 
+ #define VAAPI_TEST_TIMEOUT_MS 2000
+-#define VAAPI_PROBE_BINARY u"vaapitest"_ns
++// Firefox 160 folded the old vaapitest program into `gfxtest vaapi`.
++#define VAAPI_PROBE_BINARY u"gfxtest"_ns
+ 
+ nsresult GfxInfo::Init() {
+   DiscoverDrmRenderDevice();
+@@ -79,7 +80,7 @@ void GfxInfo::DiscoverDrmRenderDevice() {
+   }
+ }
+ 
+-// Spawn binDir/vaapitest with args; return pid and set *aOutPipe to stdout.
++// Spawn binDir/<binary> with args; return pid and set *aOutPipe to stdout.
+ static pid_t SpawnProbe(const nsAString& aBinary, const char** aArgs,
+                         int* aOutPipe) {
+   nsCOMPtr<nsIFile> appFile;
+@@ -91,6 +92,11 @@ static pid_t SpawnProbe(const nsAString& aBinary, const char** aArgs,
+     return 0;
+   }
+   exePath->Append(aBinary);
++  // NativePath() returns a temporary. Keep the bytes alive across fork/exec.
++  nsAutoCString exeNativePath;
++  if (NS_FAILED(exePath->GetNativePath(exeNativePath))) {
++    return 0;
++  }
+ 
+   int pipes[2];
+   if (pipe(pipes) != 0) {
+@@ -110,7 +116,7 @@ static pid_t SpawnProbe(const nsAString& aBinary, const char** aArgs,
+     close(pipes[1]);
+     // Close other fds? leave open is fine for short probe.
+     char* argv[10];
+-    argv[0] = const_cast<char*>(exePath->NativePath().get());
++    argv[0] = exeNativePath.BeginWriting();
+     int i = 0;
+     for (; aArgs[i] && i < 8; ++i) {
+       argv[i + 1] = const_cast<char*>(aArgs[i]);
+@@ -189,7 +195,7 @@ void GfxInfo::GetDataVAAPI() {
+     return;
+   }
+ 
+-  const char* args[] = {"-d", mDrmRenderDevice.get(), nullptr};
++  const char* args[] = {"vaapi", "-d", mDrmRenderDevice.get(), nullptr};
+   int pipeFd = -1;
+   pid_t pid = SpawnProbe(VAAPI_PROBE_BINARY, args, &pipeFd);
+   if (!pid) {
+-- 
+2.56.1
+

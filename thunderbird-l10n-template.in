@@ -1,0 +1,14 @@
+%package -n %{name}-__LANG__
+Summary:	%{langname___LANG__} interface for Thunderbird
+BuildArch:	noarch
+License:	GPL
+Group:		Networking/Mail
+Url:		https://www.thunderbird.net/
+Requires:	%{name} = %{EVRD}
+Requires:	locales-%{locale___LANG__}
+
+%description -n %{name}-__LANG__
+%{langname___LANG__} localization for Thunderbird.
+
+%files -n %{name}-__LANG__
+%{tb_langdir}/langpack-%{language___LANG__}@thunderbird.mozilla.org.xpi

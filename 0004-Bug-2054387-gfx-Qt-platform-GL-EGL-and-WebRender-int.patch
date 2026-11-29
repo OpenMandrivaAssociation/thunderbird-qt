@@ -1,0 +1,2102 @@
+From b1d7bac5b1a5ed99c71f50c2276627508ef6ad33 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Sun, 12 Jul 2026 18:23:25 +0200
+Subject: [PATCH] Bug 2054387 - gfx: Qt platform, GL/EGL, and WebRender
+ integration. r?#gfx-reviewers
+
+Add gfxPlatformQt and wire GLContext/EGL, layers, and WebRender
+compositors for the Qt widget toolkit (including software and EGL
+present paths).
+
+Differential Revision: https://phabricator.services.mozilla.com/D311738
+---
+ gfx/2d/2D.h                                   |   5 +-
+ gfx/2d/Factory.cpp                            |  10 +-
+ gfx/2d/NativeFontResourceFreeType.cpp         |   2 +-
+ gfx/2d/NativeFontResourceFreeType.h           |   2 +-
+ gfx/2d/UnscaledFontFreeType.h                 |   2 +-
+ gfx/2d/moz.build                              |   8 +-
+ gfx/gl/GLBlitHelper.cpp                       |  11 +-
+ gfx/gl/GLBlitHelper.h                         |  10 +-
+ gfx/gl/GLContext.h                            |   2 +-
+ gfx/gl/GLContextProvider.h                    |   6 +
+ gfx/gl/GLContextProviderEGL.cpp               |  52 +++-
+ gfx/gl/GLContextProviderGLX.cpp               |   2 +-
+ gfx/gl/GLContextProviderLinux.cpp             |  13 +-
+ gfx/gl/GLLibraryEGL.cpp                       |  38 ++-
+ gfx/gl/SharedSurface.cpp                      |   8 +-
+ gfx/gl/moz.build                              |  14 +-
+ gfx/layers/BuildConstants.h                   |   2 +-
+ gfx/layers/CanvasRenderer.cpp                 |   4 +-
+ gfx/layers/ImageContainer.h                   |   4 +-
+ gfx/layers/apz/test/gtest/TestPanning.cpp     |   6 +-
+ gfx/layers/moz.build                          |   5 +-
+ gfx/layers/opengl/CompositorOGL.cpp           |   6 +-
+ gfx/layers/wr/WebRenderBridgeParent.cpp      |   2 +-
+ gfx/layers/opengl/CompositorOGL.h             |   2 +-
+ gfx/layers/opengl/OGLShaderProgram.cpp        |   2 +-
+ gfx/layers/opengl/TextureHostOGL.cpp          |   4 +-
+ gfx/skia/moz.build                            |   6 +-
+ gfx/src/X11UndefineNone.h                     |   6 +
+ gfx/src/X11Util.h                             |   8 +
+ gfx/thebes/SharedFontList.cpp                 |  14 +-
+ gfx/thebes/SharedFontList.h                   |   6 +-
+ gfx/thebes/gfxFcPlatformFontList.cpp          |  46 ++++
+ gfx/thebes/gfxFcPlatformFontList.h            |   2 +-
+ gfx/thebes/gfxPlatform.cpp                    |  24 +-
+ gfx/thebes/gfxPlatformQt.cpp                  | 243 ++++++++++++++++++
+ gfx/thebes/gfxPlatformQt.h                    |  54 ++++
+ gfx/thebes/moz.build                          |  29 ++-
+ gfx/webrender_bindings/RenderCompositor.cpp   |  10 +-
+ .../RenderCompositorEGL.cpp                   |  73 ++++--
+ .../RenderCompositorOGLSWGL.cpp               |  12 +-
+ gfx/webrender_bindings/moz.build              |   9 +-
+ widget/CompositorWidget.h                     |   4 +-
+ widget/LookAndFeel.h                          |  11 +
+ widget/NativeMenuSupport.h                    |   2 +-
+ widget/Theme.cpp                              |   7 +-
+ widget/WidgetEventImpl.cpp                    |   6 +-
+ widget/headless/HeadlessWidget.h              |   2 +-
+ widget/nsCUPSShim.h                           |   2 +
+ widget/nsIGtkTaskbarProgress.idl              |   7 +-
+ widget/nsIWidget.h                            |   2 +-
+ widget/nsXPLookAndFeel.cpp                    |   1 +
+ widget/windows/nsLookAndFeel.cpp              |   4 +
+ 52 files changed, 683 insertions(+), 129 deletions(-)
+ create mode 100644 gfx/thebes/gfxPlatformQt.cpp
+ create mode 100644 gfx/thebes/gfxPlatformQt.h
+
+diff --git a/gfx/2d/2D.h b/gfx/2d/2D.h
+index 8bf0728d6c73..a47806ab7701 100644
+--- a/gfx/2d/2D.h
++++ b/gfx/2d/2D.h
+@@ -35,7 +35,8 @@
+ #include "mozilla/gfx/FontData.h"
+ #include "nsRegionFwd.h"
+ 
+-#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_GTK) || \
++    defined(MOZ_WIDGET_QT)
+ #  ifndef MOZ_ENABLE_FREETYPE
+ #    define MOZ_ENABLE_FREETYPE
+ #  endif
+@@ -2298,7 +2299,7 @@ class GFX2D_API Factory {
+       bool aHasColorGlyphs = false);
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   static already_AddRefed<ScaledFont> CreateScaledFontForFontconfigFont(
+       const RefPtr<UnscaledFont>& aUnscaledFont, Float aSize,
+       RefPtr<SharedFTFace> aFace, FcPattern* aPattern);
+diff --git a/gfx/2d/Factory.cpp b/gfx/2d/Factory.cpp
+index 3e2e95a045ba..cb96798023f3 100644
+--- a/gfx/2d/Factory.cpp
++++ b/gfx/2d/Factory.cpp
+@@ -23,7 +23,7 @@
+ #  include "UnscaledFontMac.h"
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  include "NativeFontResourceFreeType.h"
+ #  include "ScaledFontFontconfig.h"
+ #  include "UnscaledFontFreeType.h"
+@@ -392,7 +392,7 @@ already_AddRefed<NativeFontResource> Factory::CreateNativeFontResource(
+ #elif defined(XP_DARWIN)
+     case FontType::MAC:
+       return NativeFontResourceMac::Create(aData, aSize);
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     case FontType::FONTCONFIG:
+       return NativeFontResourceFontconfig::Create(aData, aSize);
+ #elif defined(MOZ_WIDGET_ANDROID)
+@@ -418,7 +418,7 @@ bool Factory::ValidateUnscaledFontDescriptor(FontType aType,
+ #elif defined(XP_DARWIN)
+     case FontType::MAC:
+       return true;
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     case FontType::FONTCONFIG:
+       return UnscaledFontFontconfig::ValidateFontDescriptor(
+           aName, aNameLength, aResultName, aIndex);
+@@ -445,7 +445,7 @@ already_AddRefed<UnscaledFont> Factory::CreateUnscaledFontFromFontDescriptor(
+     case FontType::MAC:
+       return UnscaledFontMac::CreateFromFontDescriptor(aData, aDataLength,
+                                                        aIndex);
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     case FontType::FONTCONFIG:
+       return UnscaledFontFontconfig::CreateFromFontDescriptor(
+           aData, aDataLength, aIndex);
+@@ -470,7 +470,7 @@ already_AddRefed<ScaledFont> Factory::CreateScaledFontForMacFont(
+ }
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ already_AddRefed<ScaledFont> Factory::CreateScaledFontForFontconfigFont(
+     const RefPtr<UnscaledFont>& aUnscaledFont, Float aSize,
+     RefPtr<SharedFTFace> aFace, FcPattern* aPattern) {
+diff --git a/gfx/2d/NativeFontResourceFreeType.cpp b/gfx/2d/NativeFontResourceFreeType.cpp
+index 2d6358ad1686..1ce8b603aadb 100644
+--- a/gfx/2d/NativeFontResourceFreeType.cpp
++++ b/gfx/2d/NativeFontResourceFreeType.cpp
+@@ -53,7 +53,7 @@ already_AddRefed<SharedFTFace> NativeFontResourceFreeType::CloneFace(
+   return Factory::NewSharedFTFaceFromData(mFontData, aFaceIndex);
+ }
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ NativeFontResourceFontconfig::NativeFontResourceFontconfig(
+     const uint8_t*&& aFontData, uint32_t aDataLength)
+     : NativeFontResourceFreeType(std::move(aFontData), aDataLength) {}
+diff --git a/gfx/2d/NativeFontResourceFreeType.h b/gfx/2d/NativeFontResourceFreeType.h
+index 9b65eca3fe03..5d2403dd31f8 100644
+--- a/gfx/2d/NativeFontResourceFreeType.h
++++ b/gfx/2d/NativeFontResourceFreeType.h
+@@ -39,7 +39,7 @@ class NativeFontResourceFreeType : public NativeFontResource {
+   RefPtr<FontData> mFontData;
+ };
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ class NativeFontResourceFontconfig final : public NativeFontResourceFreeType {
+  public:
+   MOZ_DECLARE_REFCOUNTED_VIRTUAL_TYPENAME(NativeFontResourceFontconfig,
+diff --git a/gfx/2d/UnscaledFontFreeType.h b/gfx/2d/UnscaledFontFreeType.h
+index 37b293b9b7f7..ae4582f8afd3 100644
+--- a/gfx/2d/UnscaledFontFreeType.h
++++ b/gfx/2d/UnscaledFontFreeType.h
+@@ -80,7 +80,7 @@ class UnscaledFontFreeType : public UnscaledFont {
+                                     uint32_t aNumVariations, FT_Face aFace);
+ };
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ class UnscaledFontFontconfig : public UnscaledFontFreeType {
+  public:
+   MOZ_DECLARE_REFCOUNTED_VIRTUAL_TYPENAME(UnscaledFontFontconfig, override)
+diff --git a/gfx/2d/moz.build b/gfx/2d/moz.build
+index 058076fbf82f..1a5961b3569a 100644
+--- a/gfx/2d/moz.build
++++ b/gfx/2d/moz.build
+@@ -97,7 +97,7 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+         "ScaledFontDWrite.h",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "qt"):
+     EXPORTS.mozilla.gfx += [
+         "UnscaledFontFreeType.h",
+     ]
+@@ -109,7 +109,7 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
+         "NativeFontResourceFreeType.h",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "qt"):
+     SOURCES += [
+         "ScaledFontFontconfig.cpp",
+     ]
+@@ -224,12 +224,12 @@ FINAL_LIBRARY = "xul"
+ for var in ("USE_CAIRO", "MOZ2D_HAS_MOZ_CAIRO"):
+     DEFINES[var] = True
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "qt"):
+     DEFINES["MOZ_ENABLE_FREETYPE"] = True
+ 
+ COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "qt"):
+     CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+ 
+ LOCAL_INCLUDES += CONFIG["SKIA_INCLUDES"]
+diff --git a/gfx/gl/GLBlitHelper.cpp b/gfx/gl/GLBlitHelper.cpp
+index d738d4b86e55..4d0fba52c3af 100644
+--- a/gfx/gl/GLBlitHelper.cpp
++++ b/gfx/gl/GLBlitHelper.cpp
+@@ -46,7 +46,7 @@
+ #  include "mozilla/layers/D3D11ZeroCopyTextureImage.h"
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  include "mozilla/layers/DMABUFSurfaceImage.h"
+ #  include "mozilla/widget/DMABufDevice.h"
+ #  include "mozilla/widget/DMABufSurface.h"
+@@ -206,7 +206,7 @@ const char* const kFragConvert_ColorMatrix = R"(
+     return (uColorMatrix * vec4(src, 1)).rgb;
+   }
+ )";
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ const char* const kFragConvert_ColorMatrixBGR = R"(
+   uniform mediump MAT4X3 uColorMatrix;
+ 
+@@ -1032,7 +1032,7 @@ bool GLBlitHelper::BlitSdToFramebuffer(const layers::SurfaceDescriptor& asd,
+                   destRect, destOrigin, fbSize, convertAlpha);
+     }
+ #endif
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     case layers::SurfaceDescriptor::TSurfaceDescriptorDMABuf: {
+       const auto& sd = asd.get_SurfaceDescriptorDMABuf();
+       RefPtr<DMABufSurface> surface = DMABufSurface::CreateDMABufSurface(sd);
+@@ -1048,6 +1048,7 @@ bool GLBlitHelper::BlitSdToFramebuffer(const layers::SurfaceDescriptor& asd,
+   }
+ }
+ 
++
+ // -------------------------------------
+ 
+ const char* GLBlitHelper::GetAlphaMixin(
+@@ -1684,7 +1685,7 @@ void GLBlitHelper::BlitTextureToTexture(GLuint srcTex, GLuint destTex,
+ }
+ 
+ // -------------------------------------
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ bool GLBlitHelper::Blit(DMABufSurface* surface, const gfx::IntRect& destRect,
+                         OriginPos destOrigin, const gfx::IntSize& fbSize,
+                         Maybe<gfxAlphaType> convertAlpha,
+@@ -1798,7 +1799,9 @@ bool GLBlitHelper::Blit(DMABufSurface* surface, const gfx::IntRect& destRect,
+ 
+   return true;
+ }
++#endif
+ 
++#ifdef MOZ_WIDGET_GTK
+ bool GLBlitHelper::BlitYCbCrTexturesToDMABuf(BufferSurface* aSource,
+                                              DMABufSurface* aDest) {
+   if (aSource->GetTextureCount() != 3) {
+diff --git a/gfx/gl/GLBlitHelper.h b/gfx/gl/GLBlitHelper.h
+index bf80daf5d29f..631c29c93b26 100644
+--- a/gfx/gl/GLBlitHelper.h
++++ b/gfx/gl/GLBlitHelper.h
+@@ -47,6 +47,8 @@ class MacIOSurface;
+ 
+ #ifdef MOZ_WIDGET_GTK
+ class BufferSurface;
++#endif
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ class DMABufSurface;
+ #endif
+ 
+@@ -77,7 +79,7 @@ class SurfaceTextureDescriptor;
+ class MacIOSurfaceImage;
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ class DMABUFSurfaceImage;
+ #endif
+ }  // namespace layers
+@@ -274,11 +276,13 @@ class GLBlitHelper final {
+             const gfx::IntSize& fbSize = gfx::IntSize(),
+             Maybe<gfxAlphaType> convertAlpha = {}) const;
+ #endif
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   bool Blit(DMABufSurface* surface, const gfx::IntRect& destRect,
+             OriginPos destOrigin, const gfx::IntSize& fbSize = gfx::IntSize(),
+             Maybe<gfxAlphaType> convertAlpha = {},
+             gfx::SurfaceFormat aDestFormat = gfx::SurfaceFormat::UNKNOWN) const;
++#endif
++#ifdef MOZ_WIDGET_GTK
+   bool BlitYCbCrTexturesToDMABuf(BufferSurface* aSource, DMABufSurface* aDest);
+ #endif
+ 
+@@ -358,7 +362,7 @@ extern const char* const kFragSample_ThreePlane;
+ extern const char* const kFragConvert_None;
+ extern const char* const kFragConvert_BGR;
+ extern const char* const kFragConvert_ColorMatrix;
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ extern const char* const kFragConvert_ColorMatrixBGR;
+ #endif
+ extern const char* const kFragConvert_ColorLut3d;
+diff --git a/gfx/gl/GLContext.h b/gfx/gl/GLContext.h
+index 8cc2a0369607..0d5bc41372f4 100644
+--- a/gfx/gl/GLContext.h
++++ b/gfx/gl/GLContext.h
+@@ -3876,7 +3876,7 @@ class GLContext : public GenericAtomicRefCounted, public SupportsWeakPtr {
+   virtual GLenum GetPreferredARGB32Format() const { return LOCAL_GL_RGBA; }
+ 
+   virtual GLenum GetPreferredEGLImageTextureTarget() const {
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     return LOCAL_GL_TEXTURE_2D;
+ #else
+     if (IsExtensionSupported(OES_EGL_image_external) &&
+diff --git a/gfx/gl/GLContextProvider.h b/gfx/gl/GLContextProvider.h
+index b79089334af5..70ae200d19e2 100644
+--- a/gfx/gl/GLContextProvider.h
++++ b/gfx/gl/GLContextProvider.h
+@@ -59,6 +59,12 @@ namespace gl {
+ #  include "GLContextProviderImpl.h"
+ #  undef GL_CONTEXT_PROVIDER_NAME
+ #  define GL_CONTEXT_PROVIDER_DEFAULT GLContextProviderLinux
++#elif defined(MOZ_WIDGET_QT)
++// Qt uses the Linux provider with EGL only until GLX/DMABuf helpers are shared.
++#  define GL_CONTEXT_PROVIDER_NAME GLContextProviderLinux
++#  include "GLContextProviderImpl.h"
++#  undef GL_CONTEXT_PROVIDER_NAME
++#  define GL_CONTEXT_PROVIDER_DEFAULT GLContextProviderLinux
+ #endif
+ 
+ #if defined(MOZ_WIDGET_UIKIT)
+diff --git a/gfx/gl/GLContextProviderEGL.cpp b/gfx/gl/GLContextProviderEGL.cpp
+index d128fc69d484..45c3712fa276 100644
+--- a/gfx/gl/GLContextProviderEGL.cpp
++++ b/gfx/gl/GLContextProviderEGL.cpp
+@@ -7,6 +7,13 @@
+     ((EGLNativeWindowType)aWidget->GetNativeData(NS_NATIVE_EGL_WINDOW))
+ #  define GET_NATIVE_WINDOW_FROM_COMPOSITOR_WIDGET(aWidget) \
+     (aWidget->AsGTK()->GetEGLNativeWindow())
++#elif defined(MOZ_WIDGET_QT)
++#  include "mozilla/widget/QtCompositorWidget.h"
++#  include "mozilla/widget/QtEglUtils.h"
++#  define GET_NATIVE_WINDOW_FROM_REAL_WIDGET(aWidget) \
++    ((EGLNativeWindowType)aWidget->GetNativeData(NS_NATIVE_EGL_WINDOW))
++#  define GET_NATIVE_WINDOW_FROM_COMPOSITOR_WIDGET(aWidget) \
++    (aWidget->AsQt()->GetEGLNativeWindow())
+ #elif defined(MOZ_WIDGET_ANDROID)
+ #  define GET_NATIVE_WINDOW_FROM_REAL_WIDGET(aWidget) \
+     ((EGLNativeWindowType)aWidget->GetNativeData(NS_JAVA_SURFACE))
+@@ -295,7 +302,7 @@ already_AddRefed<GLContext> GLContextEGLFactory::CreateImpl(
+   gl->MakeCurrent();
+   gl->SetIsDoubleBuffered(doubleBuffered);
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (surface) {
+     const int interval = gfxVars::SwapIntervalEGL() ? 1 : 0;
+     egl->fSwapInterval(interval);
+@@ -488,7 +495,7 @@ bool GLContextEGL::RenewSurface(CompositorWidget* aWidget) {
+   }
+   const bool ok = MakeCurrent(true);
+   MOZ_ASSERT(ok);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (mSurface) {
+     const int interval = gfxVars::SwapIntervalEGL() ? 1 : 0;
+     mEgl->fSwapInterval(interval);
+@@ -843,12 +850,32 @@ WaylandOffscreenGLSurface::~WaylandOffscreenGLSurface() {
+ EGLSurface GLContextEGL::CreateWaylandOffscreenSurface(
+     EglDisplay& egl, EGLConfig config, mozilla::gfx::IntSize& pbsize) {
+   wl_egl_window* eglwindow = nullptr;
++  struct wl_compositor* compositor = nullptr;
++
++#if defined(MOZ_WIDGET_GTK)
++  if (GdkDisplay* gdkDisplay = gdk_display_get_default()) {
++    compositor = gdk_wayland_display_get_wl_compositor(gdkDisplay);
++  }
++#endif
++#if defined(MOZ_WIDGET_QT)
++  if (!compositor) {
++    compositor = static_cast<struct wl_compositor*>(
++        widget::QtGetWaylandCompositor());
++  }
++#endif
++  if (!compositor) {
++    return nullptr;
++  }
+ 
+-  struct wl_compositor* compositor =
+-      gdk_wayland_display_get_wl_compositor(gdk_display_get_default());
+   struct wl_surface* wlsurface = wl_compositor_create_surface(compositor);
++  if (!wlsurface) {
++    return nullptr;
++  }
+   eglwindow = wl_egl_window_create(wlsurface, pbsize.width, pbsize.height);
+-  if (!eglwindow) return nullptr;
++  if (!eglwindow) {
++    wl_surface_destroy(wlsurface);
++    return nullptr;
++  }
+ 
+   const auto surface = egl.fCreateWindowSurface(
+       config, reinterpret_cast<EGLNativeWindowType>(eglwindow), nullptr);
+@@ -856,6 +883,9 @@ EGLSurface GLContextEGL::CreateWaylandOffscreenSurface(
+     MOZ_DIAGNOSTIC_ASSERT(!sWaylandOffscreenGLSurfaces.Contains(surface));
+     sWaylandOffscreenGLSurfaces.LookupOrInsert(
+         surface, new WaylandOffscreenGLSurface(wlsurface, eglwindow));
++  } else {
++    wl_egl_window_destroy(eglwindow);
++    wl_surface_destroy(wlsurface);
+   }
+   return surface;
+ }
+@@ -1061,10 +1091,12 @@ EGLSurface GLContextEGL::CreateCompatibleSurface(void* aWindow) const {
+ 
+ static void FillContextAttribs(bool es3, bool useGles, nsTArray<EGLint>* out) {
+   out->AppendElement(LOCAL_EGL_SURFACE_TYPE);
+-#ifdef MOZ_WAYLAND
++  // Offscreen/singleton GL configs. GTK Wayland needs WINDOW_BIT + a dummy
++  // wl_egl_window. Qt Wayland must keep PBUFFER/surfaceless: forcing WINDOW_BIT
++  // here made context creation fail when no wl_compositor dummy was available
++  // and left the browser without a working compositor.
++#if defined(MOZ_WIDGET_GTK) && defined(MOZ_WAYLAND)
+   if (GdkIsWaylandDisplay()) {
+-    // Wayland on desktop does not support PBuffer or FBO.
+-    // We create a dummy wl_egl_window instead.
+     out->AppendElement(LOCAL_EGL_WINDOW_BIT);
+   } else
+ #endif
+@@ -1182,7 +1214,7 @@ RefPtr<GLContextEGL> GLContextEGL::CreateWithoutSurface(
+     const std::shared_ptr<EglDisplay> egl, const GLContextCreateDesc& desc,
+     nsACString* const out_failureId) {
+   const auto WithUseGles = [&](const bool useGles) -> RefPtr<GLContextEGL> {
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     // First try creating a context with no config and no surface, this is what
+     // we really want, and seems to be the only way to make selecting software
+     // Mesa init properly when it's not the first device.
+@@ -1221,7 +1253,7 @@ RefPtr<GLContextEGL> GLContextEGL::CreateWithoutSurface(
+ 
+     auto dummySize = mozilla::gfx::IntSize{16, 16};
+     EGLSurface surface = nullptr;
+-#ifdef MOZ_WAYLAND
++#if defined(MOZ_WIDGET_GTK) && defined(MOZ_WAYLAND)
+     if (GdkIsWaylandDisplay()) {
+       surface = GLContextEGL::CreateWaylandOffscreenSurface(*egl, surfaceConfig,
+                                                             dummySize);
+diff --git a/gfx/gl/GLContextProviderGLX.cpp b/gfx/gl/GLContextProviderGLX.cpp
+index cfec89c05afb..75f571578f07 100644
+--- a/gfx/gl/GLContextProviderGLX.cpp
++++ b/gfx/gl/GLContextProviderGLX.cpp
+@@ -288,7 +288,7 @@ GLXLibrary::WrapperScope::~WrapperScope() {
+ std::shared_ptr<XlibDisplay> GLXLibrary::GetDisplay() {
+   std::shared_ptr<XlibDisplay> display;
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK)
+   static const bool kHaveGtk = !!gdk_display_get_default();
+   if (kHaveGtk) {
+     display = XlibDisplay::Borrow(DefaultXDisplay());
+diff --git a/gfx/gl/GLContextProviderLinux.cpp b/gfx/gl/GLContextProviderLinux.cpp
+index 87bfa48d5042..27651a797ffb 100644
+--- a/gfx/gl/GLContextProviderLinux.cpp
++++ b/gfx/gl/GLContextProviderLinux.cpp
+@@ -11,7 +11,7 @@ namespace mozilla::gl {
+ using namespace mozilla::gfx;
+ using namespace mozilla::widget;
+ 
+-#ifdef MOZ_X11
++#if defined(MOZ_X11) && defined(MOZ_WIDGET_GTK)
+ static class GLContextProviderGLX sGLContextProviderGLX;
+ #endif
+ static class GLContextProviderEGL sGLContextProviderEGL;
+@@ -22,12 +22,13 @@ already_AddRefed<GLContext> GLContextProviderLinux::CreateForCompositorWidget(
+   if (gfxVars::UseEGL()) {
+     return sGLContextProviderEGL.CreateForCompositorWidget(
+         aCompositorWidget, aHardwareWebRender, aForceAccelerated);
+-#ifdef MOZ_X11
++#if defined(MOZ_X11) && defined(MOZ_WIDGET_GTK)
+   } else {
+     return sGLContextProviderGLX.CreateForCompositorWidget(
+         aCompositorWidget, aHardwareWebRender, aForceAccelerated);
+ #endif
+   }
++  return nullptr;
+ }
+ 
+ /*static*/
+@@ -38,29 +39,31 @@ already_AddRefed<GLContext> GLContextProviderLinux::CreateHeadless(
+     // We request EGL if software is required, because we don't know
+     // what X11 is using. It could be software or hardware.
+     return sGLContextProviderEGL.CreateHeadless(desc, out_failureId);
+-#ifdef MOZ_X11
++#if defined(MOZ_X11) && defined(MOZ_WIDGET_GTK)
+   } else {
+     return sGLContextProviderGLX.CreateHeadless(desc, out_failureId);
+ #endif
+   }
++  return nullptr;
+ }
+ 
+ /*static*/
+ GLContext* GLContextProviderLinux::GetGlobalContext() {
+   if (gfxVars::UseEGL()) {
+     return sGLContextProviderEGL.GetGlobalContext();
+-#ifdef MOZ_X11
++#if defined(MOZ_X11) && defined(MOZ_WIDGET_GTK)
+   } else {
+     return sGLContextProviderGLX.GetGlobalContext();
+ #endif
+   }
++  return nullptr;
+ }
+ 
+ /*static*/
+ void GLContextProviderLinux::Shutdown() {
+   if (gfxVars::UseEGL()) {
+     sGLContextProviderEGL.Shutdown();
+-#ifdef MOZ_X11
++#if defined(MOZ_X11) && defined(MOZ_WIDGET_GTK)
+   } else {
+     sGLContextProviderGLX.Shutdown();
+ #endif
+diff --git a/gfx/gl/GLLibraryEGL.cpp b/gfx/gl/GLLibraryEGL.cpp
+index 16fa9e71a6f0..74e495fd0eb3 100644
+--- a/gfx/gl/GLLibraryEGL.cpp
++++ b/gfx/gl/GLLibraryEGL.cpp
+@@ -40,9 +40,17 @@
+ #  include "mozilla/widget/DMABufDevice.h"
+ #  ifdef MOZ_WAYLAND
+ #    include "mozilla/widget/nsWaylandDisplay.h"
+-#  endif  // MOZ_WIDGET_GTK
++#  endif
+ #  include <gdk/gdk.h>
+-#endif  // MOZ_WAYLAND
++#endif
++
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
++#  include "mozilla/widget/DMABufDevice.h"
++#endif
++
++#ifdef MOZ_WIDGET_QT
++#  include "mozilla/widget/QtEglUtils.h"
++#endif
+ 
+ #include <mutex>  // for call_once
+ 
+@@ -177,7 +185,7 @@ static std::shared_ptr<EglDisplay> GetAndInitDisplay(
+   return EglDisplay::Create(egl, display, false, aProofOfLock);
+ }
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ static std::shared_ptr<EglDisplay> GetAndInitDeviceDisplay(
+     GLLibraryEGL& egl, const StaticMutexAutoLock& aProofOfLock) {
+   nsAutoCString drmRenderDevice(gfx::gfxVars::DrmRenderDevice());
+@@ -1145,11 +1153,13 @@ std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayLocked(
+     }
+   } else {
+     void* nativeDisplay = EGL_DEFAULT_DISPLAY;
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     if (!ret && (!gfx::gfxVars::WebglUseHardware() || aFlags.mForceSoftware)) {
+       // Initialize a swrast egl device such as llvmpipe
+       ret = GetAndInitSoftwareDisplay(*this, aProofOfLock);
+     }
++#endif
++#ifdef MOZ_WIDGET_GTK
+     // Initialize the display the normal way
+     if (!ret && !gdk_display_get_default() && !aFlags.mForceSoftware) {
+       ret = GetAndInitDeviceDisplay(*this, aProofOfLock);
+@@ -1171,7 +1181,6 @@ std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayLocked(
+     MOZ_ASSERT(!aFlags.mForceSoftware,
+                "Software rendering not supported by EGL on macOS");
+ #endif
+-
+     // Initialize a display selecting a power preference, if supported.
+     if (!ret && !aFlags.mForceSoftware &&
+         IsExtensionSupported(EGLLibExtension::ANGLE_display_power_preference)) {
+@@ -1192,6 +1201,25 @@ std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayLocked(
+       }
+     }
+ 
++#ifdef MOZ_WIDGET_QT
++    if (!ret && !aFlags.mForceSoftware) {
++      // Bind EGL to the same native display QPA is using. Using
++      // EGL_DEFAULT_DISPLAY can pick the wrong platform (e.g. Wayland when
++      // Firefox is on xcb) and then crash in eglCreateWindowSurface.
++      if (widget::QtIsWaylandDisplay()) {
++        nativeDisplay = widget::QtGetWaylandDisplay();
++        if (!nativeDisplay) {
++          NS_WARNING("Failed to get Qt wl_display for EGL.");
++          return nullptr;
++        }
++      } else if (widget::QtIsX11Display()) {
++        void* xDisplay = widget::QtGetX11Display();
++        if (xDisplay) {
++          nativeDisplay = xDisplay;
++        }
++      }
++    }
++#endif
+     if (!ret && !aFlags.mForceSoftware) {
+       ret = GetAndInitDisplay(*this, nativeDisplay, aProofOfLock);
+     }
+diff --git a/gfx/gl/SharedSurface.cpp b/gfx/gl/SharedSurface.cpp
+index 37ea564beb9e..050c3230b117 100644
+--- a/gfx/gl/SharedSurface.cpp
++++ b/gfx/gl/SharedSurface.cpp
+@@ -32,11 +32,13 @@
+ #  include "SharedSurfaceIO.h"
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  include "SharedSurfaceDMABUF.h"
+-#  include "gfxPlatformGtk.h"
+ #  include "mozilla/widget/DMABufDevice.h"
+ #endif
++#ifdef MOZ_WIDGET_GTK
++#  include "gfxPlatformGtk.h"
++#endif
+ 
+ #ifdef MOZ_WIDGET_ANDROID
+ #  include "SharedSurfaceAndroidHardwareBuffer.h"
+@@ -116,7 +118,7 @@ UniquePtr<SurfaceFactory> SurfaceFactory::Create(
+ #endif
+ 
+     case layers::TextureType::DMABUF:
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+       if (gl.GetContextType() == GLContextType::EGL &&
+           widget::DMABufDevice::IsDMABufWebGLEnabled()) {
+         return SurfaceFactory_DMABUF::Create(gl);
+diff --git a/gfx/gl/moz.build b/gfx/gl/moz.build
+index d3da2796aaef..0ea9a21de099 100644
+--- a/gfx/gl/moz.build
++++ b/gfx/gl/moz.build
+@@ -11,7 +11,7 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "uikit":
+     gl_provider = "EAGL"
+     DEFINES["GLES_SILENCE_DEPRECATION"] = 1
+-elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "qt"):
+     gl_provider = "Linux"
+ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
+     gl_provider = "EGL"
+@@ -106,14 +106,18 @@ elif gl_provider == "Linux":
+     # as it includes X11 headers which cause conflicts.
+     SOURCES += [
+         "GLContextProviderLinux.cpp",
++    ]
++    # DMABuf helpers are shared by GTK and Qt; GLX remains GTK/X11 only.
++    SOURCES += [
+         "SharedSurfaceDMABUF.cpp",
+     ]
+     SOURCE_HEADERS += [
+         "SharedSurfaceDMABUF.h",
+     ]
+-    EXPORTS += ["GLContextGLX.h", "GLXLibrary.h"]
+-    if CONFIG["MOZ_X11"]:
+-        SOURCES += ["GLContextProviderGLX.cpp"]
++    if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++        EXPORTS += ["GLContextGLX.h", "GLXLibrary.h"]
++        if CONFIG["MOZ_X11"]:
++            SOURCES += ["GLContextProviderGLX.cpp"]
+ 
+ UNIFIED_SOURCES += [
+     "AndroidSurfaceTexture.cpp",
+@@ -147,7 +151,7 @@ include("/ipc/chromium/chromium-config.mozbuild")
+ 
+ FINAL_LIBRARY = "xul"
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "qt"):
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
+     CFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
+ 
+diff --git a/gfx/layers/BuildConstants.h b/gfx/layers/BuildConstants.h
+index 247b33b83fd4..d4e83584613b 100644
+--- a/gfx/layers/BuildConstants.h
++++ b/gfx/layers/BuildConstants.h
+@@ -37,7 +37,7 @@ constexpr bool kIsMacOS =
+ #endif
+ 
+ constexpr bool kIsLinux =
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     true;
+ #else
+     false;
+diff --git a/gfx/layers/CanvasRenderer.cpp b/gfx/layers/CanvasRenderer.cpp
+index f763dc04a80d..b3209b116f3b 100644
+--- a/gfx/layers/CanvasRenderer.cpp
++++ b/gfx/layers/CanvasRenderer.cpp
+@@ -12,7 +12,7 @@
+ #include "mozilla/gfx/gfxVars.h"
+ #include "nsICanvasRenderingContextInternal.h"
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  include "mozilla/widget/DMABufDevice.h"
+ #  include "mozilla/widget/DMABufSurface.h"
+ #endif
+@@ -110,7 +110,7 @@ TextureType TexTypeForWebgl(KnowsCompositor* const knowsCompositor,
+     return TextureType::MacIOSurface;
+   }
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (kIsLinux) {
+     if (!knowsCompositor->UsingSoftwareWebRender() &&
+         widget::DMABufDevice::IsDMABufWebGLEnabled()) {
+diff --git a/gfx/layers/ImageContainer.h b/gfx/layers/ImageContainer.h
+index 3f557a663ccd..c73429b05c5c 100644
+--- a/gfx/layers/ImageContainer.h
++++ b/gfx/layers/ImageContainer.h
+@@ -87,7 +87,7 @@ class SurfaceTextureImage;
+ class AndroidImageReaderImage;
+ #elif defined(XP_DARWIN)
+ class MacIOSurfaceImage;
+-#elif MOZ_WIDGET_GTK
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ class DMABUFSurfaceImage;
+ #endif
+ 
+@@ -186,7 +186,7 @@ class Image {
+   virtual MacIOSurfaceImage* AsMacIOSurfaceImage() { return nullptr; }
+ #endif
+   virtual PlanarYCbCrImage* AsPlanarYCbCrImage() { return nullptr; }
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   virtual DMABUFSurfaceImage* AsDMABUFSurfaceImage() { return nullptr; }
+ #endif
+ 
+diff --git a/gfx/layers/apz/test/gtest/TestPanning.cpp b/gfx/layers/apz/test/gtest/TestPanning.cpp
+index f1e8cde6219b..c32d1e0360d6 100644
+--- a/gfx/layers/apz/test/gtest/TestPanning.cpp
++++ b/gfx/layers/apz/test/gtest/TestPanning.cpp
+@@ -541,7 +541,7 @@ TEST_F(APZCPanningTesterMock, HoldGesture_ActiveWheelListener) {
+   PanGesture(PanGestureInput::PANGESTURE_MAYSTART, manager, panPoint,
+              ScreenPoint(0, 0), mcc->Time());
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // On Linux, send a CANCELLED. This signifies the end of the hold gesture.
+   // (On Mac the widget code goes directly to sending START.)
+   mcc->AdvanceByMillis(5);
+@@ -614,7 +614,7 @@ TEST_F(APZCPanningTesterMock, HoldGesture_PreventDefaultAfterLongHold) {
+   // Allow enough time to pass for the content response timeout to be reached.
+   mcc->AdvanceByMillis(30);
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // On Linux, send a CANCELLED. This signifies the end of the hold gesture.
+   // (On Mac the widget code goes directly to sending START.)
+   QueueMockHitResult(scrollId, dispatchToContent);
+@@ -695,7 +695,7 @@ TEST_F(APZCPanningTesterMock, HoldGesture_SubframeTargeting) {
+   PanGesture(PanGestureInput::PANGESTURE_MAYSTART, manager, panPoint,
+              ScreenPoint(0, 0), mcc->Time());
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // On Linux, send a CANCELLED. This signifies the end of the hold gesture.
+   // (On Mac the widget code goes directly to sending START.)
+   mcc->AdvanceByMillis(5);
+diff --git a/gfx/layers/moz.build b/gfx/layers/moz.build
+index fd7e3ff97f4e..9c6f454173c5 100644
+--- a/gfx/layers/moz.build
++++ b/gfx/layers/moz.build
+@@ -244,7 +244,7 @@ EXPORTS.mozilla.layers += [
+     "ZoomConstraints.h",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "qt"):
+     EXPORTS.mozilla.layers += [
+         "DMABUFSurfaceImage.h",
+         "opengl/DMABUFTextureClientOGL.h",
+@@ -256,7 +256,8 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+         "opengl/DMABUFTextureHostOGL.cpp",
+     ]
+ 
+-if CONFIG["MOZ_WAYLAND"]:
++# Native Wayland layers currently depend on widget/gtk helpers.
++if CONFIG["MOZ_WAYLAND"] and CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     EXPORTS.mozilla.layers += [
+         "NativeLayerRemoteWayland.h",
+         "NativeLayerRootRemoteWaylandChild.h",
+diff --git a/gfx/layers/opengl/CompositorOGL.cpp b/gfx/layers/opengl/CompositorOGL.cpp
+index f0a9c92a1f77..d2dfc73cb8bd 100644
+--- a/gfx/layers/opengl/CompositorOGL.cpp
++++ b/gfx/layers/opengl/CompositorOGL.cpp
+@@ -288,7 +288,7 @@ void CompositorOGL::CleanupResources() {
+   mNativeLayersReferenceRT = nullptr;
+   mFullWindowRenderTarget = nullptr;
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // TextureSources might hold RefPtr<gl::GLContext>.
+   // All of them needs to be released to destroy GLContext.
+   // GLContextGLX has to be destroyed before related gtk window is destroyed.
+@@ -1649,7 +1649,7 @@ void PerUnitTexturePoolOGL::DestroyTextures() {
+ }
+ 
+ void CompositorOGL::RegisterTextureSource(TextureSource* aTextureSource) {
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (mDestroyed) {
+     return;
+   }
+@@ -1658,7 +1658,7 @@ void CompositorOGL::RegisterTextureSource(TextureSource* aTextureSource) {
+ }
+ 
+ void CompositorOGL::UnregisterTextureSource(TextureSource* aTextureSource) {
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (mDestroyed) {
+     return;
+   }
+diff --git a/gfx/layers/wr/WebRenderBridgeParent.cpp b/gfx/layers/wr/WebRenderBridgeParent.cpp
+--- a/gfx/layers/wr/WebRenderBridgeParent.cpp
++++ b/gfx/layers/wr/WebRenderBridgeParent.cpp
+@@ -660,7 +660,7 @@ static bool ValidateFontDescriptor(wr::Vec<uint8_t>& aBytes,
+       gfx::FontType::DWRITE
+ #elif defined(XP_DARWIN)
+       gfx::FontType::MAC
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+       gfx::FontType::FONTCONFIG
+ #elif defined(MOZ_WIDGET_ANDROID)
+       gfx::FontType::FREETYPE
+diff --git a/gfx/layers/opengl/CompositorOGL.h b/gfx/layers/opengl/CompositorOGL.h
+index d3f9fd7ef6b8..e851796d1ef0 100644
+--- a/gfx/layers/opengl/CompositorOGL.h
++++ b/gfx/layers/opengl/CompositorOGL.h
+@@ -411,7 +411,7 @@ class CompositorOGL final : public Compositor {
+   // with a non-null aNativeLayer.
+   RefPtr<NativeLayer> mCurrentNativeLayer;
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // Hold TextureSources which own device data that have to be deleted before
+   // destroying this CompositorOGL.
+   std::unordered_set<TextureSource*> mRegisteredTextureSources;
+diff --git a/gfx/layers/opengl/OGLShaderProgram.cpp b/gfx/layers/opengl/OGLShaderProgram.cpp
+index e6040c3456ea..c2c5a8eaba0f 100644
+--- a/gfx/layers/opengl/OGLShaderProgram.cpp
++++ b/gfx/layers/opengl/OGLShaderProgram.cpp
+@@ -115,7 +115,7 @@ void ShaderConfigOGL::SetRoundedClip(bool aEnabled) {
+ void ShaderConfigOGL::SetNV12(bool aEnabled) {
+   SetFeature(ENABLE_TEXTURE_NV12, aEnabled);
+   MOZ_ASSERT(!(mFeatures & ENABLE_TEXTURE_YCBCR));
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   SetFeature(ENABLE_TEXTURE_NV12_GA_SWITCH, aEnabled);
+ #endif
+ }
+diff --git a/gfx/layers/opengl/TextureHostOGL.cpp b/gfx/layers/opengl/TextureHostOGL.cpp
+index 914a8e6bfb35..f7772b402b85 100644
+--- a/gfx/layers/opengl/TextureHostOGL.cpp
++++ b/gfx/layers/opengl/TextureHostOGL.cpp
+@@ -35,7 +35,7 @@
+ #  include "mozilla/webrender/RenderAndroidSurfaceTextureHost.h"
+ #endif
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  include "mozilla/layers/DMABUFTextureHostOGL.h"
+ #endif
+ 
+@@ -112,7 +112,7 @@ already_AddRefed<TextureHost> CreateTextureHostOGL(
+       break;
+     }
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     case SurfaceDescriptor::TSurfaceDescriptorDMABuf: {
+       const SurfaceDescriptorDMABuf& desc = aDesc.get_SurfaceDescriptorDMABuf();
+       result = new DMABUFTextureHostOGL(aFlags, desc);
+diff --git a/gfx/skia/moz.build b/gfx/skia/moz.build
+index 5dacf12c5778..9369c6d9c032 100644
+--- a/gfx/skia/moz.build
++++ b/gfx/skia/moz.build
+@@ -558,7 +558,7 @@ if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('cocoa', 'uikit'):
+     SOURCES += [
+         'skia/src/ports/SkTypeface_mac_ct.cpp',
+     ]
+-if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'gtk':
++if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'qt'):
+     UNIFIED_SOURCES += [
+         'skia/src/ports/SkLog_stdio.cpp',
+         'skia/src/ports/SkOSFile_posix.cpp',
+@@ -653,7 +653,7 @@ LOCAL_INCLUDES += [
+     "/gfx/harfbuzz/src",
+ ]
+ 
+-if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'android'):
++if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'android', 'qt'):
+     LOCAL_INCLUDES += [
+         "/gfx/cairo/cairo/src",
+     ]
+@@ -661,6 +661,8 @@ if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'android'):
+ 
+ if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'gtk':
+     CXXFLAGS += CONFIG['MOZ_PANGO_CFLAGS']
++elif CONFIG['MOZ_WIDGET_TOOLKIT'] == 'qt':
++    CXXFLAGS += CONFIG['MOZ_QT6_CFLAGS']
+ 
+ if CONFIG['TARGET_CPU'] in ('mips32', 'mips64'):
+     # The skia code uses `mips` as a variable, but it's a builtin preprocessor
+diff --git a/gfx/src/X11UndefineNone.h b/gfx/src/X11UndefineNone.h
+index 7e59f366b442..0fbd12626bb8 100644
+--- a/gfx/src/X11UndefineNone.h
++++ b/gfx/src/X11UndefineNone.h
+@@ -55,3 +55,9 @@
+ #  undef Success
+ #  define X11Success 0
+ #endif
++
++// X11/extensions/XI.h defines COUNT as 0, which breaks enum variants named
++// COUNT (e.g. in WebRender FFI headers). Qt's XCB platform can pull XI.h in.
++#ifdef COUNT
++#  undef COUNT
++#endif
+diff --git a/gfx/src/X11Util.h b/gfx/src/X11Util.h
+index 8f2ee2b0fd58..deeaf74d9e86 100644
+--- a/gfx/src/X11Util.h
++++ b/gfx/src/X11Util.h
+@@ -13,6 +13,9 @@
+ 
+ #  include "X11UndefineNone.h"
+ #  include "mozilla/WidgetUtilsGtk.h"
++#elif defined(MOZ_WIDGET_QT)
++#  include <X11/Xlib.h>
++#  include "X11UndefineNone.h"
+ #else
+ #  error Unknown toolkit
+ #endif
+@@ -30,6 +33,11 @@ inline Display* DefaultXDisplay() {
+   if (mozilla::widget::GdkIsX11Display(gdkDisplay)) {
+     return GDK_DISPLAY_XDISPLAY(gdkDisplay);
+   }
++#elif defined(MOZ_WIDGET_QT)
++  // Qt owns the X display connection via the xcb QPA plugin; callers that need
++  // a Display* should obtain it through Qt native interfaces. Returning null
++  // here keeps X11-optional code paths safe.
++  return nullptr;
+ #endif
+   return nullptr;
+ }
+diff --git a/gfx/thebes/SharedFontList.cpp b/gfx/thebes/SharedFontList.cpp
+index 66de7a385f6c..ee1f15e6a825 100644
+--- a/gfx/thebes/SharedFontList.cpp
++++ b/gfx/thebes/SharedFontList.cpp
+@@ -317,7 +317,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+     auto* face = facePtrs[0].ToPtr<Face>(aList);
+     if (face && face->HasValidDescriptor()) {
+       aFaceList.AppendElement(face);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+       if (face->mSize) {
+         return true;
+       }
+@@ -348,7 +348,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+     auto* face = facePtrs[faceIndex].ToPtr<Face>(aList);
+     if (face && face->HasValidDescriptor()) {
+       aFaceList.AppendElement(face);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+       if (face->mSize) {
+         return true;
+       }
+@@ -373,7 +373,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+       face = facePtrs[order[trial]].ToPtr<Face>(aList);
+       if (face && face->HasValidDescriptor()) {
+         aFaceList.AppendElement(face);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+         if (face->mSize) {
+           return true;
+         }
+@@ -418,7 +418,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+       } else if (distance == minDistance) {
+         if (matched) {
+           aFaceList.AppendElement(matched);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+           if (matched->mSize) {
+             anyNonScalable = true;
+           }
+@@ -432,7 +432,7 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+   MOZ_ASSERT(matched, "didn't match a font within a family");
+   if (matched) {
+     aFaceList.AppendElement(matched);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     if (matched->mSize) {
+       anyNonScalable = true;
+     }
+@@ -445,14 +445,14 @@ bool Family::FindAllFacesForStyleInternal(FontList* aList,
+ void Family::FindAllFacesForStyle(FontList* aList, const gfxFontStyle& aStyle,
+                                   nsTArray<Face*>& aFaceList,
+                                   bool aIgnoreSizeTolerance) const {
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   bool anyNonScalable =
+ #else
+   (void)
+ #endif
+       FindAllFacesForStyleInternal(aList, aStyle, aFaceList);
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // aFaceList now contains whatever faces are the best style match for
+   // the requested style. If specifically-sized bitmap faces are supported,
+   // we need to additionally filter the list to choose the appropriate size.
+diff --git a/gfx/thebes/SharedFontList.h b/gfx/thebes/SharedFontList.h
+index 111c61f8decd..a684402dcddf 100644
+--- a/gfx/thebes/SharedFontList.h
++++ b/gfx/thebes/SharedFontList.h
+@@ -167,7 +167,7 @@ struct Face {
+     nsCString mDescriptor;  // descriptor that can be used to instantiate a
+                             // platform font reference
+     uint16_t mIndex;        // an index used with descriptor (on some platforms)
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     uint16_t mSize;  // pixel size if bitmap; zero indicates scalable
+ #endif
+     bool mFixedPitch;                  // is the face fixed-pitch (monospaced)?
+@@ -182,7 +182,7 @@ struct Face {
+   Face(FontList* aList, const InitData& aData)
+       : mDescriptor(aList, aData.mDescriptor),
+         mIndex(aData.mIndex),
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+         mSize(aData.mSize),
+ #endif
+         mFixedPitch(aData.mFixedPitch),
+@@ -201,7 +201,7 @@ struct Face {
+ 
+   String mDescriptor;
+   uint16_t mIndex;
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   uint16_t mSize;
+ #endif
+   bool mFixedPitch;
+diff --git a/gfx/thebes/gfxFcPlatformFontList.cpp b/gfx/thebes/gfxFcPlatformFontList.cpp
+index a324a20e38bb..7b721dfe7bd9 100644
+--- a/gfx/thebes/gfxFcPlatformFontList.cpp
++++ b/gfx/thebes/gfxFcPlatformFontList.cpp
+@@ -49,6 +49,11 @@
+ #  include "mozilla/WidgetUtilsGtk.h"
+ #endif
+ 
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
++// For mozilla::dom::SystemFontOptions (PContent.ipdl).
++#  include "mozilla/dom/PContent.h"
++#endif
++
+ #ifdef MOZ_X11
+ #  include "mozilla/X11Util.h"
+ #endif
+@@ -3292,3 +3297,44 @@ void gfxFcPlatformFontList::SubstituteSystemFontOptions(FcPattern* aPattern) {
+ }
+ 
+ #endif  // MOZ_WIDGET_GTK
++
++#ifdef MOZ_WIDGET_QT
++void gfxFcPlatformFontList::ClearSystemFontOptions() {
++  if (mSystemFontOptions) {
++    cairo_font_options_destroy(mSystemFontOptions);
++    mSystemFontOptions = nullptr;
++  }
++}
++
++bool gfxFcPlatformFontList::UpdateSystemFontOptions() {
++  // Qt look-and-feel font options can be wired via QFont later.
++  return false;
++}
++
++void gfxFcPlatformFontList::SystemFontOptionsToIpc(
++    dom::SystemFontOptions& aOptions) {
++  aOptions.antialias() = CAIRO_ANTIALIAS_DEFAULT;
++  aOptions.subpixelOrder() = CAIRO_SUBPIXEL_ORDER_DEFAULT;
++  aOptions.hintStyle() = CAIRO_HINT_STYLE_DEFAULT;
++  aOptions.lcdFilter() = mFreetypeLcdSetting;
++}
++
++void gfxFcPlatformFontList::UpdateSystemFontOptionsFromIpc(
++    const dom::SystemFontOptions& aOptions) {
++  ClearSystemFontOptions();
++  mSystemFontOptions = cairo_font_options_create();
++  cairo_font_options_set_antialias(mSystemFontOptions,
++                                   cairo_antialias_t(aOptions.antialias()));
++  cairo_font_options_set_hint_style(mSystemFontOptions,
++                                    cairo_hint_style_t(aOptions.hintStyle()));
++  cairo_font_options_set_subpixel_order(
++      mSystemFontOptions, cairo_subpixel_order_t(aOptions.subpixelOrder()));
++  mFreetypeLcdSetting = aOptions.lcdFilter();
++}
++
++void gfxFcPlatformFontList::SubstituteSystemFontOptions(FcPattern* aPattern) {
++  if (mSystemFontOptions) {
++    cairo_ft_font_options_substitute(mSystemFontOptions, aPattern);
++  }
++}
++#endif  // MOZ_WIDGET_QT
+diff --git a/gfx/thebes/gfxFcPlatformFontList.h b/gfx/thebes/gfxFcPlatformFontList.h
+index 59ecbb40eace..f8cf727c9342 100644
+--- a/gfx/thebes/gfxFcPlatformFontList.h
++++ b/gfx/thebes/gfxFcPlatformFontList.h
+@@ -391,7 +391,7 @@ class gfxFcPlatformFontList final : public gfxPlatformFontList {
+   RefPtr<FcConfig> mLastConfig;
+ 
+   // The current system font options in effect.
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // NOTE(emilio): This is a *system cairo* cairo_font_options_t object. As
+   // such, it can't be used outside of the few functions defined here.
+   cairo_font_options_t* mSystemFontOptions = nullptr;
+diff --git a/gfx/thebes/gfxPlatform.cpp b/gfx/thebes/gfxPlatform.cpp
+index 8d83cab8f97f..0421371e269b 100644
+--- a/gfx/thebes/gfxPlatform.cpp
++++ b/gfx/thebes/gfxPlatform.cpp
+@@ -80,6 +80,8 @@
+ #elif defined(MOZ_WIDGET_GTK)
+ #  include "DMABufFormats.h"
+ #  include "gfxPlatformGtk.h"
++#elif defined(MOZ_WIDGET_QT)
++#  include "gfxPlatformQt.h"
+ #elif defined(ANDROID)
+ #  include "gfxAndroidPlatform.h"
+ #endif
+@@ -785,6 +787,8 @@ bool gfxPlatform::HasVariationFontSupport() {
+     sHasVariationFontSupport = gfxPlatformMac::CheckVariationFontSupport();
+ #elif defined(MOZ_WIDGET_GTK)
+     sHasVariationFontSupport = gfxPlatformGtk::CheckVariationFontSupport();
++#elif defined(MOZ_WIDGET_QT)
++    sHasVariationFontSupport = gfxPlatformQt::CheckVariationFontSupport();
+ #elif defined(ANDROID)
+     sHasVariationFontSupport = gfxAndroidPlatform::CheckVariationFontSupport();
+ #else
+@@ -920,6 +924,8 @@ void gfxPlatform::Init() {
+   gPlatform = new gfxPlatformMac;
+ #elif defined(MOZ_WIDGET_GTK)
+   gPlatform = new gfxPlatformGtk;
++#elif defined(MOZ_WIDGET_QT)
++  gPlatform = new gfxPlatformQt;
+ #elif defined(ANDROID)
+   gPlatform = new gfxAndroidPlatform;
+ #else
+@@ -1755,7 +1761,7 @@ BackendPrefsData gfxPlatform::GetBackendPrefs() const {
+   data.mCanvasBitmask = BackendTypeBit(BackendType::SKIA);
+   data.mContentBitmask = BackendTypeBit(BackendType::SKIA);
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   data.mCanvasBitmask |= BackendTypeBit(BackendType::CAIRO);
+   data.mContentBitmask |= BackendTypeBit(BackendType::CAIRO);
+ #endif
+@@ -1786,7 +1792,7 @@ void gfxPlatform::InitBackendPrefs(BackendPrefsData&& aPrefsData) {
+   }
+ 
+   uint32_t swBackendBits = BackendTypeBit(BackendType::SKIA);
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   swBackendBits |= BackendTypeBit(BackendType::CAIRO);
+ #endif
+   mSoftwareBackend = GetContentBackendPref(swBackendBits);
+@@ -2476,7 +2482,7 @@ void gfxPlatform::InitWebRenderConfig() {
+ 
+   bool hasHardware = gfxConfig::IsEnabled(Feature::WEBRENDER);
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   // We require a hardware driver to back the GL context unless the user forced
+   // on WebRender.
+   if (!gfxConfig::IsForcedOnByUser(Feature::WEBRENDER) &&
+@@ -2560,7 +2566,7 @@ void gfxPlatform::InitWebRenderConfig() {
+ 
+   UpdateForceSubpixelAAWherePossible();
+ 
+-#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_ANDROID) || (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+   if (StaticPrefs::gfx_webrender_software_opengl_AtStartup()) {
+     gfxVars::SetAllowSoftwareWebRenderOGL(true);
+   }
+@@ -3035,7 +3041,7 @@ void gfxPlatform::InitHardwareVideoConfig() {
+   CODEC_HW_FEATURE_SETUP(VP9)
+ 
+   // H264/HEVC_HW_DECODE/ENCODE are used on Linux, Android, and Windows.
+-#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID) || defined(XP_WIN)
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT) || defined(MOZ_WIDGET_ANDROID) || defined(XP_WIN)
+   CODEC_HW_FEATURE_SETUP(H264)
+   CODEC_HW_FEATURE_SETUP(HEVC)
+ #endif
+@@ -3150,7 +3156,7 @@ void gfxPlatform::InitWebGLConfig() {
+     }
+   }
+ 
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (kIsLinux) {
+     FeatureState& feature =
+         gfxConfig::GetFeature(Feature::DMABUF_SURFACE_EXPORT);
+@@ -3453,7 +3459,7 @@ bool gfxPlatform::UsesOffMainThreadCompositing() {
+     result = gfxVars::BrowserTabsRemoteAutostart() ||
+              !StaticPrefs::
+                  layers_offmainthreadcomposition_force_disabled_AtStartup();
+-#if defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+     // Linux users who chose OpenGL are being included in OMTC
+     result |= StaticPrefs::
+         layers_acceleration_force_enabled_AtStartup_DoNotUseDirectly();
+@@ -4042,7 +4048,7 @@ bool gfxPlatform::FallbackFromAcceleration(FeatureStatus aStatus,
+   }
+ #endif
+ 
+-#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_ANDROID) || (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT))
+   // Before we disable OpenGL and HW_COMPOSITING, we should check if we can
+   // fallback from WebRender to Software WebRender + OpenGL compositing.
+   if (swglFallbackAllowed && gfxVars::AllowSoftwareWebRenderOGL() &&
+@@ -4055,7 +4061,7 @@ bool gfxPlatform::FallbackFromAcceleration(FeatureStatus aStatus,
+   }
+ #endif
+   // Android does not want to fallback to SW-WR.
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (swglFallbackAllowed && gfxVars::AllowSoftwareWebRenderOGL() &&
+       gfxVars::UseSoftwareWebRender()) {
+     // Fallback from Software WebRender + OpenGL to Software WebRender.
+diff --git a/gfx/thebes/gfxPlatformQt.cpp b/gfx/thebes/gfxPlatformQt.cpp
+new file mode 100644
+index 000000000000..8c056d839ec4
+--- /dev/null
++++ b/gfx/thebes/gfxPlatformQt.cpp
+@@ -0,0 +1,243 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "gfxPlatformQt.h"
++
++#include "gfx2DGlue.h"
++#include "gfxConfig.h"
++#include "gfxFcPlatformFontList.h"
++#include "gfxImageSurface.h"
++#include "mozilla/gfx/2D.h"
++#include "mozilla/gfx/Logging.h"
++#include "mozilla/gfx/gfxVars.h"
++#include "mozilla/Components.h"
++#include "mozilla/StaticPrefs_media.h"
++#include "mozilla/StaticPrefs_widget.h"
++#include "mozilla/TimeStamp.h"
++#include "mozilla/widget/DMABufDevice.h"
++#include "mozilla/widget/DMABufFormats.h"
++#include "SoftwareVsyncSource.h"
++#include "nsIGfxInfo.h"
++#include "nsXULAppAPI.h"
++#include "prenv.h"
++
++#pragma GCC visibility push(default)
++#include <QGuiApplication>
++#include <QScreen>
++#pragma GCC visibility pop
++
++using namespace mozilla;
++using namespace mozilla::gfx;
++using namespace mozilla::widget;
++
++static FT_Library gPlatformFTLibrary = nullptr;
++
++// Highest monitor refresh rate in Hz (at least 60). Used for the software
++// vsync timer so high-refresh displays are not capped at 60 Hz.
++static double QtHighestScreenRefreshRateHz() {
++  double best = gfxPlatform::GetSoftwareVsyncRate();
++  if (!qGuiApp) {
++    return best;
++  }
++  const QList<QScreen*> screens = QGuiApplication::screens();
++  for (QScreen* screen : screens) {
++    if (!screen) {
++      continue;
++    }
++    // refreshRate() is 0 when unknown on some platforms.
++    const qreal hz = screen->refreshRate();
++    if (hz > best) {
++      best = double(hz);
++    }
++  }
++  // Clamp to a sane range (CI/tests assume not far below 60; upper bound
++  // avoids pathological values from buggy drivers).
++  if (best < 59.0) {
++    best = 60.0;
++  } else if (best > 360.0) {
++    best = 360.0;
++  }
++  return best;
++}
++
++static TimeDuration QtVsyncPeriodFromScreens() {
++  return TimeDuration::FromMilliseconds(1000.0 / QtHighestScreenRefreshRateHz());
++}
++
++gfxPlatformQt::gfxPlatformQt() {
++  // Enable EGL-based WebRender compositing on Linux/Qt (X11 and Wayland QPA).
++  // Content processes inherit this via gfxVars.
++  if (XRE_IsParentProcess() && !IsHeadless()) {
++    gfxVars::SetUseEGL(true);
++    InitDmabufConfig();
++    if (gfxConfig::IsEnabled(Feature::DMABUF)) {
++      gfxVars::SetUseDMABuf(true);
++    }
++  }
++
++  InitBackendPrefs(GetBackendPrefs());
++
++  gPlatformFTLibrary = Factory::NewFTLibrary();
++  MOZ_RELEASE_ASSERT(gPlatformFTLibrary);
++  Factory::SetFTLibrary(gPlatformFTLibrary);
++
++  // Temporary NVIDIA driver workaround (same as GTK).
++  PR_SetEnv("__GL_ALLOW_FXAA_USAGE=0");
++}
++
++gfxPlatformQt::~gfxPlatformQt() {
++  Factory::ReleaseFTLibrary(gPlatformFTLibrary);
++  gPlatformFTLibrary = nullptr;
++}
++
++already_AddRefed<gfxASurface> gfxPlatformQt::CreateOffscreenSurface(
++    const IntSize& aSize, gfxImageFormat aFormat) {
++  if (!Factory::AllowedSurfaceSize(aSize)) {
++    return nullptr;
++  }
++  RefPtr<gfxASurface> surface = new gfxImageSurface(aSize, aFormat);
++  return surface.forget();
++}
++
++bool gfxPlatformQt::CreatePlatformFontList() {
++  return gfxPlatformFontList::Initialize(new gfxFcPlatformFontList);
++}
++
++void gfxPlatformQt::ReadSystemFontList(mozilla::dom::SystemFontList* aList) {
++  gfxFcPlatformFontList::PlatformFontList()->ReadSystemFontList(aList);
++}
++
++void gfxPlatformQt::GetCommonFallbackFonts(
++    uint32_t, Script, FontPresentation, nsTArray<const char*>& aFontList) {
++  aFontList.AppendElement("DejaVu Sans");
++  aFontList.AppendElement("FreeSans");
++  aFontList.AppendElement("Arial");
++}
++
++already_AddRefed<mozilla::gfx::VsyncSource>
++gfxPlatformQt::CreateGlobalHardwareVsyncSource() {
++  // Wayland: each toplevel gets a QtWaylandVsyncSource (frame callbacks).
++  // The global source remains a rate-matched software timer for content
++  // process refresh-driver plumbing and as a fallback before windows exist.
++  // X11: same display-rate timer (XRandR via QScreen::refreshRate()).
++  return MakeAndAddRef<SoftwareVsyncSource>(QtVsyncPeriodFromScreens());
++}
++
++bool gfxPlatformQt::IsWaylandDisplay() {
++  if (IsHeadless()) {
++    return false;
++  }
++  return QGuiApplication::platformName().contains(QLatin1String("wayland"),
++                                                  Qt::CaseInsensitive);
++}
++
++bool gfxPlatformQt::CheckVariationFontSupport() { return true; }
++
++void gfxPlatformQt::InitAcceleration() {
++  gfxPlatform::InitAcceleration();
++
++  if (XRE_IsContentProcess()) {
++    ImportCachedContentDeviceData();
++  }
++}
++
++void gfxPlatformQt::InitDmabufConfig() {
++  FeatureState& feature = gfxConfig::GetFeature(Feature::DMABUF);
++  feature.EnableByDefault();
++
++  nsCString failureId;
++  int32_t status;
++  nsCOMPtr<nsIGfxInfo> gfxInfo = components::GfxInfo::Service();
++  if (NS_FAILED(gfxInfo->GetFeatureStatus(nsIGfxInfo::FEATURE_DMABUF, failureId,
++                                          &status))) {
++    feature.Disable(FeatureStatus::BlockedNoGfxInfo, "gfxInfo is broken",
++                    "FEATURE_FAILURE_NO_GFX_INFO"_ns);
++  } else if (status != nsIGfxInfo::FEATURE_STATUS_OK) {
++    feature.Disable(FeatureStatus::Blocklisted, "Blocklisted by gfxInfo",
++                    failureId);
++  }
++
++  if (StaticPrefs::widget_dmabuf_force_enabled_AtStartup()) {
++    feature.UserForceEnable("Force enabled by pref");
++  } else if (!StaticPrefs::widget_dmabuf_enabled_AtStartup()) {
++    feature.UserDisable("Force disable by pref",
++                        "FEATURE_FAILURE_USER_FORCE_DISABLED"_ns);
++  }
++
++  if (!gfxVars::UseEGL()) {
++    feature.ForceDisable(FeatureStatus::Unavailable, "Requires EGL",
++                         "FEATURE_FAILURE_REQUIRES_EGL"_ns);
++  }
++
++  if (!gfxVars::WebglUseHardware()) {
++    feature.Disable(FeatureStatus::Blocklisted,
++                    "DMABuf disabled with software rendering", failureId);
++  }
++
++  nsAutoCString drmRenderDevice;
++  gfxInfo->GetDrmRenderDevice(drmRenderDevice);
++  gfxVars::SetDrmRenderDevice(drmRenderDevice);
++
++  if (feature.IsEnabled()) {
++    DMABufDeviceLock device;
++    if (!device.GetDMABufDevice()->IsEnabled(failureId)) {
++      feature.ForceDisable(FeatureStatus::Failed, "Failed to configure",
++                           failureId);
++    }
++    (void)GetGlobalDMABufFormats();
++  }
++}
++
++void gfxPlatformQt::InitPlatformHardwareVideoConfig() {
++  FeatureState& featureDec =
++      gfxConfig::GetFeature(Feature::HARDWARE_VIDEO_DECODING);
++  if (!gfxVars::UseEGL()) {
++    featureDec.ForceDisable(FeatureStatus::Unavailable, "Requires EGL",
++                            "FEATURE_FAILURE_REQUIRES_EGL"_ns);
++    gfxConfig::ForceDisable(Feature::HARDWARE_VIDEO_ENCODING,
++                            FeatureStatus::Unavailable, "Requires EGL",
++                            "FEATURE_FAILURE_REQUIRES_EGL"_ns);
++  }
++
++  if (!featureDec.IsEnabled()) {
++    return;
++  }
++
++  FeatureState& featureZeroCopy =
++      gfxConfig::GetFeature(Feature::HW_DECODED_VIDEO_ZERO_COPY);
++
++  featureZeroCopy.EnableByDefault();
++  uint32_t state =
++      StaticPrefs::media_ffmpeg_vaapi_force_surface_zero_copy_AtStartup();
++  if (state == 0) {
++    featureZeroCopy.UserDisable("Force disable by pref",
++                                "FEATURE_FAILURE_USER_FORCE_DISABLED"_ns);
++  } else if (state == 1) {
++    featureZeroCopy.UserEnable("Force enabled by pref");
++  } else {
++    nsCString failureId;
++    int32_t status = nsIGfxInfo::FEATURE_STATUS_UNKNOWN;
++    nsCOMPtr<nsIGfxInfo> gfxInfo = components::GfxInfo::Service();
++    if (NS_FAILED(gfxInfo->GetFeatureStatus(
++            nsIGfxInfo::FEATURE_HW_DECODED_VIDEO_ZERO_COPY, failureId,
++            &status))) {
++      featureZeroCopy.Disable(FeatureStatus::BlockedNoGfxInfo,
++                              "gfxInfo is broken",
++                              "FEATURE_FAILURE_NO_GFX_INFO"_ns);
++    } else if (status == nsIGfxInfo::FEATURE_BLOCKED_PLATFORM_TEST) {
++      featureZeroCopy.ForceDisable(FeatureStatus::Unavailable,
++                                   "Force disabled by gfxInfo", failureId);
++    } else if (status != nsIGfxInfo::FEATURE_ALLOW_ALWAYS) {
++      featureZeroCopy.Disable(FeatureStatus::Blocklisted,
++                              "Blocklisted by gfxInfo", failureId);
++    }
++  }
++  if (featureZeroCopy.IsEnabled()) {
++    gfxVars::SetHwDecodedVideoZeroCopy(true);
++  }
++}
++
++namespace mozilla::gfx {
++bool IsDMABufEnabled() { return gfxVars::UseDMABuf(); }
++}  // namespace mozilla::gfx
+diff --git a/gfx/thebes/gfxPlatformQt.h b/gfx/thebes/gfxPlatformQt.h
+new file mode 100644
+index 000000000000..2bef9fa63fca
+--- /dev/null
++++ b/gfx/thebes/gfxPlatformQt.h
+@@ -0,0 +1,54 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef GFX_PLATFORM_QT_H
++#define GFX_PLATFORM_QT_H
++
++#include "gfxPlatform.h"
++
++class gfxPlatformQt final : public gfxPlatform {
++  friend class gfxPlatform;
++
++ public:
++  gfxPlatformQt();
++  virtual ~gfxPlatformQt();
++
++  static gfxPlatformQt* GetPlatform() {
++    return static_cast<gfxPlatformQt*>(gfxPlatform::GetPlatform());
++  }
++
++  already_AddRefed<gfxASurface> CreateOffscreenSurface(
++      const IntSize& aSize, gfxImageFormat aFormat) override;
++
++  bool CreatePlatformFontList() override;
++
++  void ReadSystemFontList(mozilla::dom::SystemFontList* aList) override;
++
++  void GetCommonFallbackFonts(uint32_t aCh, Script aRunScript,
++                              FontPresentation aPresentation,
++                              nsTArray<const char*>& aFontList) override;
++
++  bool SupportsApzWheelInput() const override { return true; }
++
++  already_AddRefed<mozilla::gfx::VsyncSource> CreateGlobalHardwareVsyncSource()
++      override;
++
++  bool IsWaylandDisplay() override;
++
++  static bool CheckVariationFontSupport();
++
++ protected:
++  bool AccelerateLayersByDefault() override { return true; }
++
++  void InitAcceleration() override;
++  void InitDmabufConfig();
++  void InitPlatformHardwareVideoConfig() override;
++};
++
++// Wrapper for third party code (WebRTC) where gfxVars can't be included.
++namespace mozilla::gfx {
++bool IsDMABufEnabled();
++}
++
++#endif
+diff --git a/gfx/thebes/moz.build b/gfx/thebes/moz.build
+index 0ac665d6cae3..1a20c2f340a5 100644
+--- a/gfx/thebes/moz.build
++++ b/gfx/thebes/moz.build
+@@ -150,6 +150,23 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+             "XlibDisplay.cpp",
+         ]
+ 
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++    EXPORTS += [
++        "gfxFT2FontBase.h",
++        "gfxPlatformQt.h",
++    ]
++    EXPORTS.mozilla.gfx += [
++        "PrintTargetPDF.h",
++    ]
++    SOURCES += [
++        "gfxFcPlatformFontList.cpp",
++        "gfxFT2FontBase.cpp",
++        "gfxFT2Utils.cpp",
++        "gfxPlatformQt.cpp",
++        "PrintTargetPDF.cpp",
++    ]
++    CXXFLAGS += CONFIG["MOZ_QT6_CFLAGS"]
++
+ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+     EXPORTS += [
+         "gfxDWriteCommon.h",
+@@ -268,19 +285,25 @@ LOCAL_INCLUDES += [
+     "/dom/xml",
+     "/gfx/cairo/cairo/src",
+     "/image/encoders/jpeg",
+-    "/widget/gtk",
+ ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++    LOCAL_INCLUDES += ["/widget/gtk"]
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++    LOCAL_INCLUDES += ["/widget/qt"]
++
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "qt"):
+     DEFINES["MOZ_ENABLE_FREETYPE"] = True
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "qt"):
+     CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+ 
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
+     CFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
+     CXXFLAGS += CONFIG["MOZ_PANGO_CFLAGS"]
++elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt":
++    CXXFLAGS += CONFIG["MOZ_QT6_CFLAGS"]
+ 
+ if CONFIG["MOZ_WAYLAND"]:
+     CXXFLAGS += CONFIG["MOZ_WAYLAND_CFLAGS"]
+diff --git a/gfx/webrender_bindings/RenderCompositor.cpp b/gfx/webrender_bindings/RenderCompositor.cpp
+index af1245480a87..f119c1bb4630 100644
+--- a/gfx/webrender_bindings/RenderCompositor.cpp
++++ b/gfx/webrender_bindings/RenderCompositor.cpp
+@@ -30,7 +30,8 @@
+ #  include "mozilla/widget/WinCompositorWidget.h"
+ #endif
+ 
+-#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_GTK) || \
++    defined(MOZ_WIDGET_QT)
+ #  include "mozilla/webrender/RenderCompositorEGL.h"
+ #endif
+ 
+@@ -265,7 +266,8 @@ UniquePtr<RenderCompositor> RenderCompositor::Create(
+   }
+ #endif
+ 
+-#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_GTK) || \
++    defined(MOZ_WIDGET_QT)
+   UniquePtr<RenderCompositor> eglCompositor =
+       RenderCompositorEGL::Create(aWidget, aError);
+   if (eglCompositor) {
+@@ -276,6 +278,10 @@ UniquePtr<RenderCompositor> RenderCompositor::Create(
+ #if defined(MOZ_WIDGET_ANDROID)
+   // RenderCompositorOGL is not used on android
+   return nullptr;
++#elif defined(MOZ_WIDGET_QT)
++  // Qt uses EGL window surfaces (XID / wl_egl_window). RenderCompositorOGL's
++  // GLX-oriented path is not appropriate; fall back to software if EGL fails.
++  return RenderCompositorSWGL::Create(aWidget, aError);
+ #elif defined(XP_DARWIN)
+   if (gfx::gfxVars::UseWebRenderCompositor() &&
+       aWidget->GetCompositorOptions().AllowNativeCompositor()) {
+diff --git a/gfx/webrender_bindings/RenderCompositorEGL.cpp b/gfx/webrender_bindings/RenderCompositorEGL.cpp
+index 63c39416c1de..530e9f8288f2 100644
+--- a/gfx/webrender_bindings/RenderCompositorEGL.cpp
++++ b/gfx/webrender_bindings/RenderCompositorEGL.cpp
+@@ -20,6 +20,10 @@
+ #  include "mozilla/widget/GtkCompositorWidget.h"
+ #endif
+ 
++#ifdef MOZ_WIDGET_QT
++#  include "mozilla/widget/QtCompositorWidget.h"
++#endif
++
+ #ifdef MOZ_WIDGET_ANDROID
+ #  include <android/native_window.h>
+ #  include <android/native_window_jni.h>
+@@ -50,6 +54,10 @@ UniquePtr<RenderCompositor> RenderCompositorEGL::Create(
+     }
+     return nullptr;
+   }
++  // Qt: allow deferred EGL surface creation (Wayland surface may appear only
++  // after map). BeginFrame retries CreateEGLSurface. Returning nullptr here
++  // would fall through to SWGL+QBackingStore, which is wrong for exclusive
++  // OpenGLSurface top-levels.
+   return std::make_unique<RenderCompositorEGL>(aWidget, std::move(gl));
+ }
+ 
+@@ -66,6 +74,13 @@ EGLSurface RenderCompositorEGL::CreateEGLSurface() {
+   return surface;
+ }
+ 
++static void ConfigureEGLSurfaceInterval(gl::GLContext* aGL) {
++  const auto& gle = gl::GLContextEGL::Cast(aGL);
++  const auto& egl = gle->mEgl;
++  const int interval = gfx::gfxVars::SwapIntervalEGL() ? 1 : 0;
++  egl->fSwapInterval(interval);
++}
++
+ RenderCompositorEGL::RenderCompositorEGL(
+     const RefPtr<widget::CompositorWidget>& aWidget,
+     RefPtr<gl::GLContext>&& aGL)
+@@ -83,12 +98,19 @@ RenderCompositorEGL::RenderCompositorEGL(
+     // non-blocking buffer swaps. We need MakeCurrent() to set our current EGL
+     // context before we call eglSwapInterval, which is why we do it here
+     // rather than where the surface was created.
+-    const auto& gle = gl::GLContextEGL::Cast(gl());
+-    const auto& egl = gle->mEgl;
+     MakeCurrent();
+-
+-    const int interval = gfx::gfxVars::SwapIntervalEGL() ? 1 : 0;
+-    egl->fSwapInterval(interval);
++    ConfigureEGLSurfaceInterval(gl());
++  }
++#endif
++#ifdef MOZ_WIDGET_QT
++  // Qt builds do not define MOZ_X11/MOZ_WAYLAND (GTK-tied); create the window
++  // EGL surface up front for both xcb and wayland QPA backends.
++  if (!mEGLSurface) {
++    mEGLSurface = CreateEGLSurface();
++    if (mEGLSurface) {
++      MakeCurrent();
++      ConfigureEGLSurfaceInterval(gl());
++    }
+   }
+ #endif
+ }
+@@ -103,6 +125,19 @@ RenderCompositorEGL::~RenderCompositorEGL() {
+ 
+ bool RenderCompositorEGL::BeginFrame() {
+   LOG("RenderCompositorEGL::BeginFrame()");
++#ifdef MOZ_WIDGET_QT
++  // Deferred surface: native window may only exist after the first show/map.
++  if (mEGLSurface == EGL_NO_SURFACE) {
++    if (auto* qtWidget = mWidget->AsQt()) {
++      qtWidget->SetEGLNativeWindowSize(GetBufferSize());
++    }
++    mEGLSurface = CreateEGLSurface();
++    if (mEGLSurface != EGL_NO_SURFACE) {
++      MakeCurrent();
++      ConfigureEGLSurfaceInterval(gl());
++    }
++  }
++#endif
+   if (kIsLinux && mEGLSurface == EGL_NO_SURFACE) {
+     gfxCriticalNote
+         << "We don't have EGLSurface to draw into. Called too early?";
+@@ -112,6 +147,11 @@ bool RenderCompositorEGL::BeginFrame() {
+   if (auto* gtkWidget = mWidget->AsGTK()) {
+     gtkWidget->SetEGLNativeWindowSize(GetBufferSize());
+   }
++#endif
++#ifdef MOZ_WIDGET_QT
++  if (auto* qtWidget = mWidget->AsQt()) {
++    qtWidget->SetEGLNativeWindowSize(GetBufferSize());
++  }
+ #endif
+   if (!MakeCurrent()) {
+     gfxCriticalNote << "Failed to make render context current, can't draw.";
+@@ -151,7 +191,7 @@ RenderedFrameId RenderCompositorEGL::EndFrame(
+ #endif
+ 
+   RenderedFrameId frameId = GetNextRenderFrameId();
+-#ifdef MOZ_WIDGET_GTK
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   if (mWidget->IsHidden()) {
+     return frameId;
+   }
+@@ -232,27 +272,28 @@ bool RenderCompositorEGL::Resume() {
+ 
+     gl::GLContextEGL::Cast(gl())->SetEGLSurfaceOverride(mEGLSurface);
+   } else if (kIsLinux) {
++    bool createWindowSurface = false;
+ #ifdef MOZ_X11
+     if (widget::GdkIsX11Display()) {
++      createWindowSurface = true;
++    }
++#endif
++#ifdef MOZ_WIDGET_QT
++    // Qt: always (re)create the window surface on resume for any QPA backend.
++    createWindowSurface = true;
++#endif
++    if (createWindowSurface) {
+       DestroyEGLSurface();
+       mEGLSurface = CreateEGLSurface();
+       if (mEGLSurface != EGL_NO_SURFACE) {
+-        // We have a new EGL surface, which on wayland needs to be configured
+-        // for non-blocking buffer swaps. We need MakeCurrent() to set our
+-        // current EGL context before we call eglSwapInterval, which is why we
+-        // do it here rather than where the surface was created.
+-        const auto& gle = gl::GLContextEGL::Cast(gl());
+-        const auto& egl = gle->mEgl;
++        // Need MakeCurrent() before eglSwapInterval.
+         MakeCurrent();
+-
+-        const int interval = gfx::gfxVars::SwapIntervalEGL() ? 1 : 0;
+-        egl->fSwapInterval(interval);
++        ConfigureEGLSurfaceInterval(gl());
+       } else {
+         RenderThread::Get()->HandleWebRenderError(WebRenderError::NEW_SURFACE);
+         return false;
+       }
+     }
+-#endif
+   }
+   return true;
+ }
+diff --git a/gfx/webrender_bindings/RenderCompositorOGLSWGL.cpp b/gfx/webrender_bindings/RenderCompositorOGLSWGL.cpp
+index 965cde916b42..01b37a4db704 100644
+--- a/gfx/webrender_bindings/RenderCompositorOGLSWGL.cpp
++++ b/gfx/webrender_bindings/RenderCompositorOGLSWGL.cpp
+@@ -36,6 +36,10 @@
+ #  endif
+ #endif
+ 
++#ifdef MOZ_WIDGET_QT
++#  include "mozilla/widget/QtCompositorWidget.h"
++#endif
++
+ namespace mozilla {
+ using namespace layers;
+ using namespace gfx;
+@@ -75,7 +79,9 @@ UniquePtr<RenderCompositor> RenderCompositorOGLSWGL::Create(
+     return nullptr;
+   }
+   compositor = compositorOGL;
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
++  // GPU-accelerated present of SWGL tiles via CompositorOGL + EGL window
++  // surface (avoids the pure CPU QBackingStore / Cairo path on Qt).
+   nsCString log;
+   RefPtr<CompositorOGL> compositorOGL;
+   compositorOGL = new CompositorOGL(aWidget);
+@@ -221,7 +227,7 @@ bool RenderCompositorOGLSWGL::RequestFullRender() { return mFullRender; }
+ void RenderCompositorOGLSWGL::Pause() {
+ #ifdef MOZ_WIDGET_ANDROID
+   DestroyEGLSurface();
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   mCompositor->Pause();
+ #endif
+ }
+@@ -264,7 +270,7 @@ bool RenderCompositorOGLSWGL::Resume() {
+ 
+   gl::GLContextEGL::Cast(GetGLContext())->SetEGLSurfaceOverride(mEGLSurface);
+   mCompositor->SetDestinationSurfaceSize(size.ToUnknownSize());
+-#elif defined(MOZ_WIDGET_GTK)
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   bool resumed = mCompositor->Resume();
+   if (!resumed) {
+     RenderThread::Get()->HandleWebRenderError(WebRenderError::NEW_SURFACE);
+diff --git a/gfx/webrender_bindings/moz.build b/gfx/webrender_bindings/moz.build
+index cd54fc6fa7fb..cfde02c10dfb 100644
+--- a/gfx/webrender_bindings/moz.build
++++ b/gfx/webrender_bindings/moz.build
+@@ -91,7 +91,7 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+         "RenderDcompSurfaceTextureHost.cpp",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("gtk", "qt"):
+     EXPORTS.mozilla.webrender += [
+         "RenderLinuxTextureHost.h",
+     ]
+@@ -99,7 +99,8 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+         "RenderLinuxTextureHost.cpp",
+     ]
+ 
+-if CONFIG["MOZ_WAYLAND"]:
++# RenderCompositorNative currently depends on widget/gtk Wayland surfaces.
++if CONFIG["MOZ_WAYLAND"] and CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     EXPORTS.mozilla.webrender += [
+         "RenderCompositorNative.h",
+     ]
+@@ -107,7 +108,7 @@ if CONFIG["MOZ_WAYLAND"]:
+         "RenderCompositorNative.cpp",
+     ]
+ 
+-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "qt"):
+     CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+ 
+ if CONFIG["COMPILE_ENVIRONMENT"]:
+@@ -134,6 +135,8 @@ LOCAL_INCLUDES += [
+ ]
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
++# Note: do not add MOZ_QT6_CFLAGS here. Qt headers can pull in X11 XI.h which
++# defines COUNT and corrupts cbindgen output for webrender_ffi_generated.h.
+ 
+ COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]
+ 
+diff --git a/widget/CompositorWidget.h b/widget/CompositorWidget.h
+index 9c24034d2b06..faa33cee9bc5 100644
+--- a/widget/CompositorWidget.h
++++ b/widget/CompositorWidget.h
+@@ -32,6 +32,7 @@ namespace widget {
+ 
+ class WinCompositorWidget;
+ class GtkCompositorWidget;
++class QtCompositorWidget;
+ class AndroidCompositorWidget;
+ class CocoaCompositorWidget;
+ class CompositorWidgetInitData;
+@@ -62,7 +63,7 @@ class CompositorWidgetDelegate {
+ 
+ // Platforms that support out-of-process widgets.
+ #if defined(XP_WIN) || defined(MOZ_X11) || defined(MOZ_WIDGET_ANDROID) || \
+-    defined(MOZ_WAYLAND) || defined(XP_MACOSX)
++    defined(MOZ_WAYLAND) || defined(XP_MACOSX) || defined(MOZ_WIDGET_QT)
+ // CompositorWidgetParent should implement CompositorWidget and
+ // PCompositorWidgetParent.
+ class CompositorWidgetParent;
+@@ -263,6 +264,7 @@ class CompositorWidget {
+ 
+   virtual WinCompositorWidget* AsWindows() { return nullptr; }
+   virtual GtkCompositorWidget* AsGTK() { return nullptr; }
++  virtual QtCompositorWidget* AsQt() { return nullptr; }
+   virtual AndroidCompositorWidget* AsAndroid() { return nullptr; }
+   virtual CocoaCompositorWidget* AsCocoa() { return nullptr; }
+ 
+diff --git a/widget/LookAndFeel.h b/widget/LookAndFeel.h
+index ae911763ed21..bf63623c5b8f 100644
+--- a/widget/LookAndFeel.h
++++ b/widget/LookAndFeel.h
+@@ -335,6 +335,13 @@ class LookAndFeel {
+     // The system's hour cycle, either 0 if unknown, 12, or 24.
+     HourCycle,
+ 
++    /**
++     * Whether dialog primary/accept buttons should be placed to the left of
++     * cancel/secondary actions (Windows and KDE), rather than to the right
++     * (GNOME and macOS). On Qt this follows QStyle::SH_DialogButtonLayout.
++     */
++    DialogPrimaryButtonOnLeft,
++
+     /*
+      * Not an ID; used to define the range of valid IDs.  Must be last.
+      */
+@@ -346,6 +353,10 @@ class LookAndFeel {
+     return GetInt(IntID::UseOverlayScrollbars);
+   }
+ 
++  static bool DialogPrimaryButtonOnLeft() {
++    return GetInt(IntID::DialogPrimaryButtonOnLeft) != 0;
++  }
++
+   static constexpr int32_t kDefaultTooltipOffset = 21;
+   static int32_t TooltipOffsetVertical() {
+     return GetInt(IntID::TooltipOffsetVertical, kDefaultTooltipOffset);
+diff --git a/widget/NativeMenuSupport.h b/widget/NativeMenuSupport.h
+index ffbd8f299db0..74aea5dccdaa 100644
+--- a/widget/NativeMenuSupport.h
++++ b/widget/NativeMenuSupport.h
+@@ -9,7 +9,7 @@
+ 
+ class nsIWidget;
+ 
+-#if defined(XP_MACOSX) || defined(MOZ_WIDGET_GTK)
++#if defined(XP_MACOSX) || defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  define HAS_NATIVE_MENU_SUPPORT 1
+ #endif
+ 
+diff --git a/widget/Theme.cpp b/widget/Theme.cpp
+index c8779441a860..45e258923bbb 100644
+--- a/widget/Theme.cpp
++++ b/widget/Theme.cpp
+@@ -115,12 +115,13 @@ static StaticRefPtr<Theme> gRDMInstance;
+ 
+ }  // namespace
+ 
+-#ifdef ANDROID
++#if defined(ANDROID)
+ already_AddRefed<Theme> do_CreateNativeThemeDoNotUseDirectly() {
+-  // Android doesn't have a native theme.
++  // Android uses the non-native theme.
+   return do_AddRef(new Theme(Theme::ScrollbarStyle()));
+ }
+ #endif
++// Qt: do_CreateNativeThemeDoNotUseDirectly lives in nsNativeThemeQt.cpp
+ 
+ already_AddRefed<nsITheme> do_GetBasicNativeThemeDoNotUseDirectly() {
+   if (MOZ_UNLIKELY(!gNonNativeInstance)) {
+@@ -1507,7 +1508,7 @@ UniquePtr<ScrollbarDrawing> Theme::ScrollbarStyle() {
+   return std::make_unique<ScrollbarDrawingWin>();
+ #elif defined(MOZ_WIDGET_COCOA) || defined(MOZ_WIDGET_UIKIT)
+   return std::make_unique<ScrollbarDrawingCocoa>();
+-#elif MOZ_WIDGET_GTK
++#elif defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+   return std::make_unique<ScrollbarDrawingGTK>();
+ #elif ANDROID
+   return std::make_unique<ScrollbarDrawingAndroid>();
+diff --git a/widget/WidgetEventImpl.cpp b/widget/WidgetEventImpl.cpp
+index 597bd4602582..5b78c61712a4 100644
+--- a/widget/WidgetEventImpl.cpp
++++ b/widget/WidgetEventImpl.cpp
+@@ -42,9 +42,9 @@
+ #  include "winnetwk.h"
+ #endif  // #if defined (XP_WIN)
+ 
+-#if defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX) || defined(MOZ_WIDGET_QT)
+ #  include "NativeKeyBindings.h"
+-#endif  // #if defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX)
++#endif
+ 
+ namespace mozilla {
+ 
+@@ -1329,7 +1329,7 @@ bool WidgetKeyboardEvent::InitEditCommandsFor(
+   // always trusted.
+   if (mFlags.mIsSynthesizedForTests) {
+     MOZ_DIAGNOSTIC_ASSERT(IsTrusted());
+-#if defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX)
++#if defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX) || defined(MOZ_WIDGET_QT)
+     // TODO: We should implement `NativeKeyBindings` for Windows and Android
+     //       too in bug 1301497 for getting rid of the #if.
+     widget::NativeKeyBindings::GetEditCommandsForTests(aType, *this,
+diff --git a/widget/headless/HeadlessWidget.h b/widget/headless/HeadlessWidget.h
+index 1031bf358bcd..5367b577a546 100644
+--- a/widget/headless/HeadlessWidget.h
++++ b/widget/headless/HeadlessWidget.h
+@@ -12,7 +12,7 @@
+ 
+ // The various synthesized event values are hardcoded to avoid pulling
+ // in the platform specific widget code.
+-#if defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  define MOZ_HEADLESS_SCROLL_MULTIPLIER 3
+ #  define MOZ_HEADLESS_SCROLL_DELTA_MODE \
+     mozilla::dom::WheelEvent_Binding::DOM_DELTA_LINE
+diff --git a/widget/nsCUPSShim.h b/widget/nsCUPSShim.h
+index db51d040af89..9e563f58513b 100644
+--- a/widget/nsCUPSShim.h
++++ b/widget/nsCUPSShim.h
+@@ -46,6 +46,7 @@ class nsCUPSShim {
+   X(Optional::No, cupsEnumDests)            \
+   X(Optional::No, cupsFreeDestInfo)         \
+   X(Optional::No, cupsFreeDests)            \
++  X(Optional::No, cupsFreeOptions)          \
+   X(Optional::No, cupsGetDestMediaByName)   \
+   X(Optional::Yes, cupsFindDestDefault)     \
+   X(Optional::Yes, cupsGetDestMediaDefault) \
+@@ -57,6 +58,7 @@ class nsCUPSShim {
+   X(Optional::No, cupsGetDests2)            \
+   X(Optional::No, cupsGetNamedDest)         \
+   X(Optional::No, cupsGetOption)            \
++  X(Optional::No, cupsPrintFile)            \
+   X(Optional::No, cupsServer)               \
+   X(Optional::Yes, httpAddrPort)            \
+   X(Optional::No, httpClose)                \
+diff --git a/widget/nsIGtkTaskbarProgress.idl b/widget/nsIGtkTaskbarProgress.idl
+index ebefe5e3a1d5..964913f94478 100644
+--- a/widget/nsIGtkTaskbarProgress.idl
++++ b/widget/nsIGtkTaskbarProgress.idl
+@@ -17,6 +17,11 @@ interface nsIGtkTaskbarProgress : nsITaskbarProgress
+    * Sets the window that is considered primary for purposes of
+    * setting the XApp progress property.
+    */
+-
+   void setPrimaryWindow(in mozIDOMWindowProxy aWindow);
++
++  /**
++   * Number of active downloads for launcher badge / Plasma JobView.
++   * Optional for backends that ignore it (GTK XApp progress).
++   */
++  void setActiveDownloadCount(in unsigned long count);
+ };
+diff --git a/widget/nsIWidget.h b/widget/nsIWidget.h
+index b515729bd3ff..0295413fa6f4 100644
+--- a/widget/nsIWidget.h
++++ b/widget/nsIWidget.h
+@@ -216,7 +216,7 @@ enum TouchPointerState : uint8_t {
+ #ifdef XP_WIN
+ #  define NS_NATIVE_ICOREWINDOW 103  // winrt specific
+ #endif
+-#if defined(MOZ_WIDGET_GTK)
++#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_QT)
+ #  define NS_NATIVE_EGL_WINDOW 106
+ #endif
+ #ifdef MOZ_WIDGET_ANDROID
+diff --git a/widget/nsXPLookAndFeel.cpp b/widget/nsXPLookAndFeel.cpp
+index 244880d73a4b..54ac3f344da9 100644
+--- a/widget/nsXPLookAndFeel.cpp
++++ b/widget/nsXPLookAndFeel.cpp
+@@ -159,6 +159,7 @@ static const char sIntPrefs[][45] = {
+     "ui.pointingDeviceKinds",
+     "ui.nativeMenubar",
+     "ui.hourCycle",
++    "ui.dialogPrimaryButtonOnLeft",
+ };
+ 
+ static_assert(std::size(sIntPrefs) == size_t(LookAndFeel::IntID::End),
+diff --git a/widget/windows/nsLookAndFeel.cpp b/widget/windows/nsLookAndFeel.cpp
+index 673b83db0763..b323e2596d0b 100644
+--- a/widget/windows/nsLookAndFeel.cpp
++++ b/widget/windows/nsLookAndFeel.cpp
+@@ -716,6 +716,10 @@ nsresult nsLookAndFeel::NativeGetInt(IntID aID, int32_t& aResult) {
+       aResult = static_cast<int32_t>(result);
+       break;
+     }
++    case IntID::DialogPrimaryButtonOnLeft:
++      // Windows HIG: primary/accept to the left of cancel.
++      aResult = 1;
++      break;
+     default:
+       aResult = 0;
+       res = NS_ERROR_FAILURE;
+-- 
+2.56.1
+

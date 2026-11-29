@@ -1,0 +1,1205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Wed, 25 Nov 2026 02:10:00 +0100
+Subject: [PATCH] Bug 2054387 - Qt: hold device-pixel snaps across a
+ one-app-unit wobble.
+
+1/128px quantization only collapses an ulp around a half. A real app-unit
+step (0.025 device px at 1.5x) still crosses n+0.5 for quads and the glyph
+shader's 0.875 subpixel boundary, so title text and the subscribe button
+step by one pixel while neighbouring content stays. Remember the previous
+pixel and keep it while the unsnapped value is within 0.05 device px of
+that boundary. A real move past the band still steps, and the first frame
+with no history rounds the way it did before. The band is in device pixels,
+so it is the same at every scale.
+
+--- a/gfx/wr/webrender/src/spatial_node.rs
++++ b/gfx/wr/webrender/src/spatial_node.rs
+@@ -10,9 +10,11 @@
+ use crate::spatial_tree::{CoordinateSystem, SpatialNodeIndex, TransformUpdateState};
+ use crate::spatial_tree::CoordinateSystemId;
+ use euclid::{Vector2D, SideOffsets2D};
++use crate::internal_types::FastHashMap;
+ use crate::scene::SceneProperties;
+ use crate::util::{LayoutFastTransform, MatrixHelpers, ScaleOffset, TransformedRectKind};
+ use crate::util::VectorHelpers;
++use std::cell::RefCell;
+ 
+ /// Defines the content of a spatial node. If the values in the descriptor don't
+ /// change, that means the rest of the fields in a spatial node will end up with
+@@ -223,6 +225,14 @@
+     /// pixel grid. Applied to this node's transforms and to the coordinate system
+     /// offset handed to its descendants.
+     pub slice_root_snap_offset: WorldVector2D,
++
++    /// Scroll frame this node snaps with. Scroll frames hash their external id
++    /// (root scroll id 0 would otherwise collide across pipelines); every other
++    /// node inherits its parent, and a root with no parent hashes its pipeline.
++    /// Recomputed in `update_tree` before `update`. Spatial-node indices are
++    /// wiped by `apply_updates`, so hysteresis is keyed by this instead.
++    #[cfg_attr(feature = "replay", serde(default))]
++    pub snap_group: u64,
+ }
+ 
+ /// Grid that a device-space offset is quantized to just before it is rounded
+@@ -273,6 +283,297 @@
+     )
+ }
+ 
++/// How close to a rounding boundary a value may sit and still keep the pixel
++/// it had last frame, in device pixels.
++///
++/// One app unit is `dpr/60` device pixels: 0.0167 at 100%, 0.025 at 150%,
++/// 0.05 at 300%. 0.05 is one app unit at 3x and two at 1.5x, so a layout
++/// wobble of that size cannot step a pixel, and a real move past the band
++/// still does. The unit is device pixels, so the same band applies at every
++/// scale and every screen size; it is not tuned to one monitor. The first
++/// frame with no history uses `round_device_pixel` (exact n+0.5 still rounds
++/// half away from zero). A full pixel of stick would freeze real motion.
++const DEVICE_SNAP_HYSTERESIS: f32 = 0.05;
++
++/// Slot identities. Rect and composite tags are multiplied by 4 and added to
++/// the edge index (0 min-x, 1 min-y, 2 max-x, 3 max-y), so those products must
++/// not collide with a scalar tag. Glyph axes use `SNAP_TAG_GLYPH` and +1.
++pub(crate) const SNAP_TAG_REF_ORIGIN: u32 = 1;
++pub(crate) const SNAP_TAG_PARENT_SCROLL: u32 = 2;
++pub(crate) const SNAP_TAG_STICKY: u32 = 3;
++pub(crate) const SNAP_TAG_SCROLL_VIEWPORT: u32 = 4;
++pub(crate) const SNAP_TAG_SCROLL_CONTENT: u32 = 5;
++pub(crate) const SNAP_TAG_SLICE_SCROLL: u32 = 6;
++pub(crate) const SNAP_TAG_SLICE_STICKY: u32 = 7;
++pub(crate) const SNAP_TAG_CS_OFFSET: u32 = 8;
++pub(crate) const SNAP_TAG_RELATIVE: u32 = 9;
++pub(crate) const SNAP_TAG_RECT: u32 = 10;
++pub(crate) const SNAP_TAG_GLYPH: u32 = 11;
++pub(crate) const SNAP_TAG_COMPOSITE: u32 = 13;
++
++/// Identity of one snapped scalar. `group` is the scroll/pipeline hash. The
++/// `i32`s are floors of a stable local position (or a child index), never the
++/// device value being rounded: floor of that value is stable across a wobble
++/// around n+0.5, but keying the slot on it would split two rects that share a
++/// column, and keying on the raw value would miss every frame.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) struct SnapSlotKey {
++    pub group: u64,
++    pub tag: u32,
++    pub a: i32,
++    pub b: i32,
++    pub c: i32,
++    pub d: i32,
++}
++
++struct SnapSlot {
++    kept: f32,
++    generation: u32,
++}
++
++struct DeviceSnapMemory {
++    active: bool,
++    generation: u32,
++    slots: FastHashMap<SnapSlotKey, SnapSlot>,
++}
++
++thread_local! {
++    static DEVICE_SNAP: RefCell<DeviceSnapMemory> = RefCell::new(DeviceSnapMemory {
++        active: false,
++        generation: 0,
++        slots: FastHashMap::default(),
++    });
++}
++
++/// Arms device-snap hysteresis for one frame build. `FrameBuilder::build`
++/// holds it across `update_tree` and primitive preparation. Hit-testing calls
++/// `update_tree` without one, so it stays on the stateless round and cannot
++/// consume the frame's slots. Dropping the guard (including on unwind) forgets
++/// slots that have not been touched for 8 frames.
++#[must_use = "device snap hysteresis ends when this guard drops"]
++pub(crate) struct DeviceSnapFrame {
++    armed: bool,
++}
++
++impl DeviceSnapFrame {
++    pub(crate) fn begin() -> Self {
++        DEVICE_SNAP.with(|cell| {
++            let mut mem = cell.borrow_mut();
++            mem.active = true;
++            mem.generation = mem.generation.wrapping_add(1);
++            if mem.generation == 0 {
++                mem.generation = 1;
++            }
++        });
++        DeviceSnapFrame { armed: true }
++    }
++}
++
++impl Drop for DeviceSnapFrame {
++    fn drop(&mut self) {
++        if !self.armed {
++            return;
++        }
++        self.armed = false;
++        DEVICE_SNAP.with(|cell| {
++            // A panic while a snap call still holds the map must not abort
++            // from a second borrow. The next `begin` re-arms the flag.
++            let Ok(mut mem) = cell.try_borrow_mut() else {
++                return;
++            };
++            let generation = mem.generation;
++            mem.active = false;
++            mem.slots.retain(|_, slot| generation.wrapping_sub(slot.generation) < 8);
++        });
++    }
++}
++
++/// `floor` saturated into `i32`. Floor, not round: a wobble around n+0.5 stays
++/// in the same bucket, and a wobble across an integer changes the bucket only
++/// where both sides already round to the same pixel. Negative values floor
++/// away from zero (`floor(-0.1) == -1`) so they do not share a bucket with 0.
++pub(crate) fn bucket_coord(value: f32) -> i32 {
++    let floored = value.floor();
++    if floored >= i32::MAX as f32 {
++        i32::MAX
++    } else if floored <= i32::MIN as f32 {
++        i32::MIN
++    } else {
++        floored as i32
++    }
++}
++
++fn mix_u64(mut value: u64) -> u64 {
++    value = value.wrapping_add(0x9E3779B97F4A7C15);
++    value = (value ^ (value >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
++    value = (value ^ (value >> 27)).wrapping_mul(0x94D049BB133111EB);
++    value ^ (value >> 31)
++}
++
++pub(crate) fn mix_snap_group(a: i32, b: i32) -> u64 {
++    mix_u64(((a as u32 as u64) << 32) | (b as u32 as u64))
++}
++
++pub(crate) fn pipeline_snap_group(id: PipelineId) -> u64 {
++    mix_u64(((id.0 as u64) << 32) | (id.1 as u64))
++}
++
++pub(crate) fn scroll_snap_group(id: ExternalScrollId) -> u64 {
++    let ExternalScrollId(scroll, pipeline) = id;
++    mix_u64(scroll ^ pipeline_snap_group(pipeline).rotate_left(17))
++}
++
++/// Round `value`, keeping `previous` when the new round is exactly one pixel
++/// away and `value` is still within `DEVICE_SNAP_HYSTERESIS` of the boundary
++/// between them. No history, a step of 0, or a step of 2 or more uses the
++/// ordinary round. `previous` is the snapped pixel, not the raw input.
++fn sticky_round_value(value: f32, previous: Option<f32>) -> f32 {
++    let rounded = round_device_pixel(value);
++    let Some(previous) = previous else {
++        return rounded;
++    };
++    let delta = (rounded - previous).abs();
++    if (delta - 1.0).abs() > 1.0e-3 {
++        return rounded;
++    }
++    let boundary = (previous + rounded) * 0.5;
++    if (value - boundary).abs() <= DEVICE_SNAP_HYSTERESIS {
++        previous
++    } else {
++        rounded
++    }
++}
++
++fn round_device_pixel_sticky(value: f32, key: SnapSlotKey) -> f32 {
++    DEVICE_SNAP.with(|cell| {
++        let mut mem = cell.borrow_mut();
++        if !mem.active {
++            return round_device_pixel(value);
++        }
++        let previous = mem.slots.get(&key).map(|slot| slot.kept);
++        let kept = sticky_round_value(value, previous);
++        let generation = mem.generation;
++        mem.slots.insert(key, SnapSlot { kept, generation });
++        kept
++    })
++}
++
++fn remember_device_snap(key: SnapSlotKey, kept: f32) {
++    DEVICE_SNAP.with(|cell| {
++        let mut mem = cell.borrow_mut();
++        if !mem.active {
++            return;
++        }
++        let generation = mem.generation;
++        mem.slots.insert(key, SnapSlot { kept, generation });
++    });
++}
++
++/// Sticky round while a `DeviceSnapFrame` is armed. With `stick == false`,
++/// store the ordinary round and return it, so a later settled frame does not
++/// keep a pixel from before the animation. With no frame armed this is
++/// `round_device_pixel` and writes nothing.
++pub(crate) fn snap_device_edge(value: f32, key: SnapSlotKey, stick: bool) -> f32 {
++    if stick {
++        round_device_pixel_sticky(value, key)
++    } else {
++        let rounded = round_device_pixel(value);
++        remember_device_snap(key, rounded);
++        rounded
++    }
++}
++
++pub(crate) fn snap_rect_edge_key(
++    group: u64,
++    tag: u32,
++    local: (i32, i32, i32, i32),
++    edge: u32,
++) -> SnapSlotKey {
++    SnapSlotKey {
++        group,
++        tag: tag.wrapping_mul(4).wrapping_add(edge),
++        a: local.0,
++        b: local.1,
++        c: local.2,
++        d: local.3,
++    }
++}
++
++/// Round each edge, one slot per edge. `local` is the floor of the rect in
++/// the space that did not wobble (local layout, not the device value). `tag`
++/// is `SNAP_TAG_RECT` for clips and quad edges so they share a decision.
++pub(crate) fn round_device_rect_sticky(
++    rect: &DeviceRect,
++    group: u64,
++    tag: u32,
++    local: (i32, i32, i32, i32),
++    stick: bool,
++) -> DeviceRect {
++    DeviceRect::new(
++        DevicePoint::new(
++            snap_device_edge(rect.min.x, snap_rect_edge_key(group, tag, local, 0), stick),
++            snap_device_edge(rect.min.y, snap_rect_edge_key(group, tag, local, 1), stick),
++        ),
++        DevicePoint::new(
++            snap_device_edge(rect.max.x, snap_rect_edge_key(group, tag, local, 2), stick),
++            snap_device_edge(rect.max.y, snap_rect_edge_key(group, tag, local, 3), stick),
++        ),
++    )
++}
++
++/// CPU side of `ps_text_run.glsl`: quantize, then `floor(q + bias)`.
++fn shader_snap_axis(pen: f32, bias: f32) -> f32 {
++    (quantize_device_offset(pen) + bias).floor()
++}
++
++/// Keep `previous` (the unsnapped pen, not a forced integer) when any bias
++/// would move its snapped pixel by exactly 1 and the quantized pen is still
++/// within 0.05px of that bias's boundary. A step of 2 or more, or a 1px step
++/// past the band, takes the new pen. An unchanged snap also takes the new pen,
++/// so the subpixel phase can move without a pixel step.
++fn sticky_glyph_pen(pen: f32, previous: Option<f32>, biases: &[f32]) -> f32 {
++    let Some(previous) = previous else {
++        return pen;
++    };
++    let quantized = quantize_device_offset(pen);
++    let mut stick = false;
++    for &bias in biases {
++        let snapped = (quantized + bias).floor();
++        let prev_snapped = shader_snap_axis(previous, bias);
++        let delta = (snapped - prev_snapped).abs();
++        if delta < 0.5 {
++            continue;
++        }
++        if (delta - 1.0).abs() > 1.0e-3 {
++            return pen;
++        }
++        let boundary = snapped.max(prev_snapped) - bias;
++        if (quantized - boundary).abs() > DEVICE_SNAP_HYSTERESIS {
++            return pen;
++        }
++        stick = true;
++    }
++    if stick { previous } else { pen }
++}
++
++/// Device-mode glyph pen. Inactive memory returns `pen` and writes nothing,
++/// matching the shader's input on the first frame and in tests. The stored
++/// value is the pen, so the shader snap and the glyph-key subpixel phase stay
++/// on the same number.
++pub(crate) fn sticky_glyph_axis(pen: f32, key: SnapSlotKey, biases: &[f32]) -> f32 {
++    DEVICE_SNAP.with(|cell| {
++        let mut mem = cell.borrow_mut();
++        if !mem.active {
++            return pen;
++        }
++        let previous = mem.slots.get(&key).map(|slot| slot.kept);
++        let kept = sticky_glyph_pen(pen, previous, biases);
++        let generation = mem.generation;
++        mem.slots.insert(key, SnapSlot { kept, generation });
++        kept
++    })
++}
++
+ /// Snap an offset to be incorporated into a transform, where the local space
+ /// may be considered the world space. We assume raster scale is 1.0, which
+ /// may not always be correct if there are intermediate surfaces used, however
+@@ -282,6 +583,11 @@
+ fn snap_offset<OffsetUnits, ScaleUnits>(
+     offset: Vector2D<f32, OffsetUnits>,
+     scale: Vector2D<f32, ScaleUnits>,
++    group: u64,
++    tag: u32,
++    a: i32,
++    b: i32,
++    stick: bool,
+ ) -> Vector2D<f32, OffsetUnits> {
+     // Snap the accumulated (composite) offset of a spatial node to the device
+     // pixel grid. Per-prim rect snapping at frame time happens in each surface's
+@@ -289,11 +595,22 @@
+     // composite offset; that offset must still be snapped here so the slice
+     // composites on an integer boundary. Scroll slices already land integer
+     // (their sampled offset is pre-snapped); sticky slices rely on this.
+-    let snapped_x = round_device_pixel(offset.x * scale.x);
+-    let snapped_y = round_device_pixel(offset.y * scale.y);
++    //
++    // Hysteresis is applied to the device-pixel value (`offset * scale`), then
++    // divided back. `a`/`b` identify which frame inside the scroll group this
++    // is (its origin or frame rect); the slot is not keyed by the offset, so
++    // scrolling still moves and a one-pixel step waits until it is 0.05px
++    // past the boundary.
++    let snap_axis = |value: f32, axis_scale: f32, axis: u32| -> f32 {
++        if axis_scale == 0.0 {
++            return value;
++        }
++        let key = SnapSlotKey { group, tag, a, b, c: axis as i32, d: 0 };
++        snap_device_edge(value * axis_scale, key, stick) / axis_scale
++    };
+     Vector2D::new(
+-        if scale.x != 0.0 { snapped_x / scale.x } else { offset.x },
+-        if scale.y != 0.0 { snapped_y / scale.y } else { offset.y },
++        snap_axis(offset.x, scale.x, 0),
++        snap_axis(offset.y, scale.y, 1),
+     )
+ }
+ 
+@@ -302,6 +619,16 @@
+         self.children.push(child);
+     }
+ 
++    /// `(snap_group, stick)`. `stick` is false while this node or an ancestor
++    /// is animating or zooming; callers still record the raw round then, so
++    /// the frame after the animation is not stuck on the pixel from before it.
++    pub(crate) fn device_snap_params(&self) -> (u64, bool) {
++        (
++            self.snap_group,
++            !self.is_ancestor_or_self_zooming && !self.is_ancestor_or_self_animating,
++        )
++    }
++
+     pub fn set_scroll_offsets(&mut self, mut offsets: Vec<SampledScrollOffset>) -> bool {
+         debug_assert!(offsets.len() > 0);
+ 
+@@ -410,6 +737,13 @@
+     ) {
+         let state = state_stack.last().unwrap();
+ 
++        // Hold a one-pixel snap while the unsnapped device position sits within
++        // 0.05px of the rounding boundary. A real move past that still steps.
++        // Animated and zooming nodes record the raw round instead, so the frame
++        // after they settle is not stuck on the pixel from before the animation.
++        let stick = !self.is_ancestor_or_self_zooming && !self.is_ancestor_or_self_animating;
++        let group = self.snap_group;
++
+         // Start by assuming we're invertible
+         self.invertible = true;
+ 
+@@ -463,6 +797,8 @@
+                 // (`SpaceSnapper` won't snap across a non-axis-aligned frame), so
+                 // snap the origin's device position here instead - otherwise a
+                 // fractional origin shifts all content below it.
++                let origin_x = bucket_coord(info.origin_in_parent_reference_frame.x);
++                let origin_y = bucket_coord(info.origin_in_parent_reference_frame.y);
+                 let parent_origin = match info.source_transform {
+                     PropertyBinding::Value(ref value)
+                         if ScaleOffset::from_transform(value).is_none() =>
+@@ -470,6 +806,11 @@
+                         snap_offset(
+                             info.origin_in_parent_reference_frame,
+                             state.coordinate_system_relative_scale_offset.scale,
++                            group,
++                            SNAP_TAG_REF_ORIGIN,
++                            origin_x,
++                            origin_y,
++                            stick,
+                         )
+                     }
+                     _ => info.origin_in_parent_reference_frame,
+@@ -484,7 +825,15 @@
+                 // between our reference frame and this node. Finally, we also include
+                 // whatever local transformation this reference frame provides.
+                 let relative_transform = resolved_transform
+-                    .then_translate(snap_offset(state.parent_accumulated_scroll_offset, state.coordinate_system_relative_scale_offset.scale))
++                    .then_translate(snap_offset(
++                        state.parent_accumulated_scroll_offset,
++                        state.coordinate_system_relative_scale_offset.scale,
++                        group,
++                        SNAP_TAG_PARENT_SCROLL,
++                        origin_x,
++                        origin_y,
++                        stick,
++                    ))
+                     .to_transform()
+                     .with_destination::<LayoutPixel>();
+ 
+@@ -529,9 +878,34 @@
+                             // viewport offset when scrolling.
+                             cs_scale_offset = scale_offset.then(&state.coordinate_system_relative_scale_offset);
+                             if let ReferenceFrameKind::Transform { should_snap: true, .. } = info.kind {
++                                // Key by the frame origin, not the composed offset:
++                                // sibling frames must not share a slot, and the
++                                // composed value is the one that wobbles.
+                                 cs_scale_offset.offset = Vector2D::new(
+-                                    round_device_pixel(cs_scale_offset.offset.x),
+-                                    round_device_pixel(cs_scale_offset.offset.y),
++                                    snap_device_edge(
++                                        cs_scale_offset.offset.x,
++                                        SnapSlotKey {
++                                            group,
++                                            tag: SNAP_TAG_CS_OFFSET,
++                                            a: origin_x,
++                                            b: origin_y,
++                                            c: 0,
++                                            d: 0,
++                                        },
++                                        stick,
++                                    ),
++                                    snap_device_edge(
++                                        cs_scale_offset.offset.y,
++                                        SnapSlotKey {
++                                            group,
++                                            tag: SNAP_TAG_CS_OFFSET,
++                                            a: origin_x,
++                                            b: origin_y,
++                                            c: 1,
++                                            d: 0,
++                                        },
++                                        stick,
++                                    ),
+                                 );
+                             }
+                         }
+@@ -605,8 +979,18 @@
+                 // transform, plus any accumulated scroll offset from our parents, plus any offset
+                 // provided by our own sticky positioning.
+                 let accumulated_offset = state.parent_accumulated_scroll_offset + sticky_offset + animated_offset;
++                let frame_x = bucket_coord(info.frame_rect.min.x);
++                let frame_y = bucket_coord(info.frame_rect.min.y);
+                 self.viewport_transform = state.coordinate_system_relative_scale_offset
+-                    .pre_offset(snap_offset(accumulated_offset, state.coordinate_system_relative_scale_offset.scale).to_untyped());
++                    .pre_offset(snap_offset(
++                        accumulated_offset,
++                        state.coordinate_system_relative_scale_offset.scale,
++                        group,
++                        SNAP_TAG_STICKY,
++                        frame_x,
++                        frame_y,
++                        stick,
++                    ).to_untyped());
+                 self.content_transform = self.viewport_transform;
+ 
+                 info.current_offset = sticky_offset + animated_offset;
+@@ -618,13 +1002,29 @@
+                 // transform, plus any accumulated scroll offset from our parents.
+                 let accumulated_offset = state.parent_accumulated_scroll_offset;
+                 self.viewport_transform = state.coordinate_system_relative_scale_offset
+-                    .pre_offset(snap_offset(accumulated_offset, state.coordinate_system_relative_scale_offset.scale).to_untyped());
++                    .pre_offset(snap_offset(
++                        accumulated_offset,
++                        state.coordinate_system_relative_scale_offset.scale,
++                        group,
++                        SNAP_TAG_SCROLL_VIEWPORT,
++                        0,
++                        0,
++                        stick,
++                    ).to_untyped());
+ 
+                 // The transformation for any content inside of us is the viewport transformation, plus
+                 // whatever scrolling offset we supply as well.
+                 let added_offset = accumulated_offset + self.scroll_offset();
+                 self.content_transform = state.coordinate_system_relative_scale_offset
+-                    .pre_offset(snap_offset(added_offset, state.coordinate_system_relative_scale_offset.scale).to_untyped());
++                    .pre_offset(snap_offset(
++                        added_offset,
++                        state.coordinate_system_relative_scale_offset.scale,
++                        group,
++                        SNAP_TAG_SCROLL_CONTENT,
++                        0,
++                        0,
++                        stick,
++                    ).to_untyped());
+ 
+                 self.coordinate_system_id = state.current_coordinate_system_id;
+             }
+@@ -639,12 +1039,29 @@
+         // already composited at the rounded offset.
+         self.slice_root_snap_offset = WorldVector2D::zero();
+         if self.is_slice_root {
+-            if let SpatialNodeType::ScrollFrame(..) | SpatialNodeType::StickyFrame(..) = self.node_type {
++            let edge = match self.node_type {
++                SpatialNodeType::ScrollFrame(..) => Some((SNAP_TAG_SLICE_SCROLL, 0, 0)),
++                SpatialNodeType::StickyFrame(ref info) => Some((
++                    SNAP_TAG_SLICE_STICKY,
++                    bucket_coord(info.frame_rect.min.x),
++                    bucket_coord(info.frame_rect.min.y),
++                )),
++                SpatialNodeType::ReferenceFrame(..) => None,
++            };
++            if let Some((tag, a, b)) = edge {
+                 debug_assert_eq!(self.coordinate_system_id, CoordinateSystemId::root());
+                 let offset = self.content_transform.offset;
+                 let snapped = Vector2D::new(
+-                    round_device_pixel(offset.x),
+-                    round_device_pixel(offset.y),
++                    snap_device_edge(
++                        offset.x,
++                        SnapSlotKey { group, tag, a, b, c: 0, d: 0 },
++                        stick,
++                    ),
++                    snap_device_edge(
++                        offset.y,
++                        SnapSlotKey { group, tag, a, b, c: 1, d: 0 },
++                        stick,
++                    ),
+                 );
+                 self.slice_root_snap_offset = WorldVector2D::from_untyped(snapped - offset);
+                 self.content_transform.offset = snapped;
+@@ -1179,3 +1596,63 @@
+     assert_eq!(round_device_pixel(10.2), 10.0);
+     assert_eq!(round_device_pixel(0.4), 0.0);
+ }
++
++#[test]
++fn sticky_round_holds_one_pixel_wobble() {
++    // No history: ordinary half-away round, including an exact half and a
++    // value one app-unit below it.
++    assert_eq!(sticky_round_value(100.5, None), 101.0);
++    assert_eq!(sticky_round_value(100.475, None), 100.0);
++    // Previous pixel 100. 100.52 is 0.02 past the boundary; 100.56 is 0.06.
++    assert_eq!(sticky_round_value(100.52, Some(100.0)), 100.0);
++    assert_eq!(sticky_round_value(100.56, Some(100.0)), 101.0);
++    // Previous pixel 101, approaching from above.
++    assert_eq!(sticky_round_value(100.48, Some(101.0)), 101.0);
++    assert_eq!(sticky_round_value(100.44, Some(101.0)), 100.0);
++    // A two-pixel jump is taken immediately.
++    assert_eq!(sticky_round_value(102.0, Some(100.0)), 102.0);
++    // The boundary between -1 and 0 is -0.5, same band.
++    assert_eq!(sticky_round_value(-0.48, Some(-1.0)), -1.0);
++    assert_eq!(sticky_round_value(-0.44, Some(-1.0)), 0.0);
++}
++
++#[test]
++fn sticky_glyph_pen_holds_subpixel_cliff() {
++    // Horizontal subpixel bias. 10.86 snaps to 10; 10.885 is just past the
++    // 10.875 boundary and stays on the old pen; 10.94 is 0.065 past it.
++    let biases = [0.125];
++    assert_eq!(shader_snap_axis(10.86, 0.125), 10.0);
++    assert_eq!(sticky_glyph_pen(10.885, Some(10.86), &biases), 10.86);
++    assert_eq!(sticky_glyph_pen(10.94, Some(10.86), &biases), 10.94);
++    assert_eq!(sticky_glyph_pen(10.885, None, &biases), 10.885);
++}
++
++#[test]
++fn sticky_rect_matches_round_without_frame_memory() {
++    let rect = DeviceRect::new(
++        DevicePoint::new(10.475, -0.5),
++        DevicePoint::new(14.6, 3.2),
++    );
++    let local = (
++        bucket_coord(rect.min.x),
++        bucket_coord(rect.min.y),
++        bucket_coord(rect.max.x),
++        bucket_coord(rect.max.y),
++    );
++    assert_eq!(
++        round_device_rect_sticky(&rect, 7, SNAP_TAG_RECT, local, true),
++        round_device_rect(&rect)
++    );
++}
++
++#[test]
++fn sticky_frame_remembers_a_one_pixel_wobble() {
++    let frame = DeviceSnapFrame::begin();
++    let key = SnapSlotKey { group: u64::MAX, tag: 99, a: 1, b: 2, c: 3, d: 4 };
++    assert_eq!(round_device_pixel_sticky(100.2, key), 100.0);
++    assert_eq!(round_device_pixel_sticky(100.52, key), 100.0);
++    assert_eq!(round_device_pixel_sticky(100.56, key), 101.0);
++    drop(frame);
++    // No guard: the same wobble rounds on its own again.
++    assert_eq!(round_device_pixel_sticky(100.52, key), 101.0);
++}
+--- a/gfx/wr/webrender/src/spatial_tree.rs
++++ b/gfx/wr/webrender/src/spatial_tree.rs
+@@ -11,6 +11,7 @@
+ use crate::print_tree::{PrintableTree, PrintTree, PrintTreePrinter};
+ use crate::scene::SceneProperties;
+ use crate::spatial_node::{ReferenceFrameInfo, SpatialNode, SpatialNodeDescriptor, SpatialNodeType, StickyFrameInfo};
++use crate::spatial_node::{pipeline_snap_group, scroll_snap_group};
+ use crate::spatial_node::{ScrollFrameInfo, ScrollFrameKind, SceneSpatialNode, SpatialNodeInfo};
+ use crate::util::{FastTransform, LayoutToWorldFastTransform, MatrixHelpers, ScaleOffset, scale_factors};
+ use smallvec::SmallVec;
+@@ -782,6 +783,7 @@
+                 is_ancestor_or_self_animating: false,
+                 is_slice_root: false,
+                 slice_root_snap_offset: WorldVector2D::zero(),
++                snap_group: 0,
+             });
+         }
+ 
+@@ -1101,7 +1103,30 @@
+         node_index: SpatialNodeIndex,
+         scene_properties: &SceneProperties,
+     ) {
++        // Scroll frames start a group of their own. Other nodes inherit the
++        // parent so a reference frame and the primitives inside its scroll
++        // share a slot identity. Computed before `update` so `snap_offset`
++        // can use it. The parent was visited first.
++        // Copy the inputs out before indexing the parent. Borrowing the node
++        // and its parent from the same vec at once does not compile, and a
++        // node is never its own parent here.
++        let (external_id, parent, pipeline_id) = {
++            let node = &self.spatial_nodes[node_index.0 as usize];
++            let external_id = match node.node_type {
++                SpatialNodeType::ScrollFrame(ref info) => Some(info.external_id),
++                _ => None,
++            };
++            (external_id, node.parent, node.pipeline_id)
++        };
++        let snap_group = match external_id {
++            Some(id) => scroll_snap_group(id),
++            None => match parent {
++                Some(parent) => self.spatial_nodes[parent.0 as usize].snap_group,
++                None => pipeline_snap_group(pipeline_id),
++            },
++        };
+         let node = &mut self.spatial_nodes[node_index.0 as usize];
++        node.snap_group = snap_group;
+ 
+         node.update(
+             &self.update_state_stack,
+--- a/gfx/wr/webrender/src/space.rs
++++ b/gfx/wr/webrender/src/space.rs
+@@ -10,7 +10,10 @@
+ use euclid::{Transform3D, Box2D, Point2D, Vector2D};
+ 
+ use api::units::{DevicePoint, DeviceRect, LayoutSideOffsets, LayoutVector2D};
+-use crate::spatial_node::{quantize_device_offset, round_device_pixel, round_device_rect};
++use crate::spatial_node::{
++    bucket_coord, quantize_device_offset, round_device_pixel, round_device_rect,
++    round_device_rect_sticky, snap_device_edge, snap_rect_edge_key, SNAP_TAG_RECT,
++};
+ use crate::spatial_tree::{CoordinateSystemId, SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace};
+ use crate::surface::SurfaceInfo;
+ use crate::util::project_rect;
+@@ -252,6 +255,13 @@
+     snapping_transform: Option<SnapTransform>,
+     /// See `set_shadow_offset`.
+     shadow_offset: LayoutVector2D,
++    /// Scroll-frame identity of the target. Clips and the quads they clip
++    /// share it, so both stick to the same pixel.
++    snap_group: u64,
++    /// False while the target or an ancestor is animating or zooming. Snaps
++    /// still record the raw round so the next settled frame is not stuck on
++    /// a pre-animation pixel.
++    allow_stick: bool,
+ }
+ 
+ impl SpaceSnapper {
+@@ -317,6 +327,8 @@
+             current_target_spatial_node_index: SpatialNodeIndex::INVALID,
+             snapping_transform: None,
+             shadow_offset: LayoutVector2D::zero(),
++            snap_group: 0,
++            allow_stick: false,
+         }
+     }
+ 
+@@ -363,11 +375,18 @@
+         target_node_index: SpatialNodeIndex,
+         spatial_tree: &SpatialTree,
+     ) {
+-        if !self.enabled || target_node_index == self.current_target_spatial_node_index {
++        if !self.enabled {
+             return;
+         }
+ 
+         let target_node = spatial_tree.get_spatial_node(target_node_index);
++        self.snap_group = target_node.snap_group;
++        self.allow_stick = !target_node.is_ancestor_or_self_zooming
++            && !target_node.is_ancestor_or_self_animating;
++
++        if target_node_index == self.current_target_spatial_node_index {
++            return;
++        }
+ 
+         self.current_target_spatial_node_index = target_node_index;
+         self.snapping_transform = if target_node.coordinate_system_id == self.raster_coord_system_id {
+@@ -449,14 +468,34 @@
+             Some(SnapTransform { ref scale_offset, swap_xy }) => {
+                 let r = if swap_xy { swap_box_xy(rect) } else { *rect };
+                 let device_rect: DeviceRect = scale_offset.map_rect(&r);
++                // Same slot identity as a quad's non-AA edges (`SNAP_TAG_RECT`
++                // plus the local floors), so a clip and the primitive it clips
++                // do not land on opposite sides of a tie.
++                let local = (
++                    bucket_coord(r.min.x),
++                    bucket_coord(r.min.y),
++                    bucket_coord(r.max.x),
++                    bucket_coord(r.max.y),
++                );
++                let snap = |value: f32, do_snap: bool, edge: u32| {
++                    if do_snap {
++                        snap_device_edge(
++                            value,
++                            snap_rect_edge_key(self.snap_group, SNAP_TAG_RECT, local, edge),
++                            self.allow_stick,
++                        )
++                    } else {
++                        value
++                    }
++                };
+                 let snapped = DeviceRect::new(
+                     DevicePoint::new(
+-                        if snap_x { round_device_pixel(device_rect.min.x) } else { device_rect.min.x },
+-                        if snap_y { round_device_pixel(device_rect.min.y) } else { device_rect.min.y },
++                        snap(device_rect.min.x, snap_x, 0),
++                        snap(device_rect.min.y, snap_y, 1),
+                     ),
+                     DevicePoint::new(
+-                        if snap_x { round_device_pixel(device_rect.max.x) } else { device_rect.max.x },
+-                        if snap_y { round_device_pixel(device_rect.max.y) } else { device_rect.max.y },
++                        snap(device_rect.max.x, snap_x, 2),
++                        snap(device_rect.max.y, snap_y, 3),
+                     ),
+                 );
+                 let unmapped: Box2D<f32, F> = scale_offset.unmap_rect(&snapped);
+@@ -494,9 +533,21 @@
+             Some(SnapTransform { ref scale_offset, swap_xy }) => {
+                 let rect = if swap_xy { swap_box_xy(rect) } else { *rect };
+                 let device_rect: DeviceRect = scale_offset.map_rect(&rect);
++                let local = (
++                    bucket_coord(rect.min.x),
++                    bucket_coord(rect.min.y),
++                    bucket_coord(rect.max.x),
++                    bucket_coord(rect.max.y),
++                );
+                 let snapped: DeviceRect = match rounding {
+                     SnapRounding::Exact => unreachable!("returned above"),
+-                    SnapRounding::Nearest => round_device_rect(&device_rect),
++                    SnapRounding::Nearest => round_device_rect_sticky(
++                        &device_rect,
++                        self.snap_group,
++                        SNAP_TAG_RECT,
++                        local,
++                        self.allow_stick,
++                    ),
+                     SnapRounding::RoundOut => device_rect.round_out(),
+                     SnapRounding::Line { horizontal } =>
+                         snap_line_device_rect(&device_rect, horizontal ^ swap_xy),
+--- a/gfx/wr/webrender/src/quad.rs
++++ b/gfx/wr/webrender/src/quad.rs
+@@ -26,7 +26,9 @@
+ use crate::renderer::{BlendMode, GpuBufferAddress, GpuBufferBuilder, GpuBufferBuilderF, GpuBufferDataF, GpuBufferDataI};
+ use crate::segment::EdgeMask;
+ use crate::space::SpaceMapper;
+-use crate::spatial_node::round_device_rect;
++use crate::spatial_node::{
++    bucket_coord, round_device_rect, snap_device_edge, snap_rect_edge_key, SNAP_TAG_RECT,
++};
+ use crate::spatial_tree::{CoordinateSpaceMapping, SpatialNodeIndex, SpatialTree};
+ use crate::transform::GpuTransformId;
+ use crate::util::{extract_inner_rect_k, MatrixHelpers, MaxRect, ScaleOffset};
+@@ -737,6 +739,9 @@
+             None => DeviceRect::max_rect(),
+         };
+ 
++        let (snap_group, stick) = spatial_tree
++            .get_spatial_node(transform.prim_spatial_node_index())
++            .device_snap_params();
+         let quad = create_quad_primitive(
+             &local_bounds,
+             &local_pattern_rect,
+@@ -744,6 +749,8 @@
+             transform.as_2d_scale_offset(),
+             round_edges,
+             pattern,
++            snap_group,
++            stick,
+         );
+ 
+         let main_prim_address = match rounded_clip {
+@@ -1018,6 +1025,9 @@
+     frame_state: &mut FrameBuildingState,
+ ) -> Option<RenderTaskId> {
+     let round_edges = !aa_flags;
++    let (snap_group, stick) = spatial_tree
++        .get_spatial_node(prim_spatial_node_index)
++        .device_snap_params();
+     let quad = create_quad_primitive(
+         local_bounds,
+         local_pattern_rect,
+@@ -1025,6 +1035,8 @@
+         local_to_device_scale_offset,
+         round_edges,
+         pattern,
++        snap_group,
++        stick,
+     );
+ 
+     let main_prim_address = frame_state.frame_gpu_data.f32.push(&quad);
+@@ -1468,6 +1480,9 @@
+         }
+     }
+ 
++    let (snap_group, stick) = spatial_tree
++        .get_spatial_node(transform.prim_spatial_node_index())
++        .device_snap_params();
+     let indirect_prim_address = write_prim_blocks(
+         &mut frame_state.frame_gpu_data.f32,
+         local_bounds,
+@@ -1476,6 +1491,8 @@
+         transform.as_2d_scale_offset(),
+         !aa_flags,
+         pattern,
++        snap_group,
++        stick,
+     );
+ 
+     // Classify each tile within the quad to be Pattern / Mask / Clipped
+@@ -2361,9 +2378,13 @@
+         } else {
+             segment.edge_flags
+         };
++        let (snap_group, stick) = spatial_tree
++            .get_spatial_node(clip.spatial_node)
++            .device_snap_params();
+         let prim = create_quad_primitive(
+             &visible_bounds, &pattern_rect, &device_rect,
+             transform.as_2d_scale_offset(), !aa_flags, &pattern,
++            snap_group, stick,
+         );
+         let address = frame_state.frame_gpu_data.f32.push(&prim);
+         let device_bounds = transform.as_2d_scale_offset()
+@@ -2699,6 +2720,50 @@
+         && !pattern_kind.requires_backdrop_readback()
+ }
+ 
++/// Round the edges `round_edges` names. The slot identity matches
++/// `SpaceSnapper`'s nearest and axis snaps (`SNAP_TAG_RECT` and the floors of
++/// the local rect), so a clip established during visibility and the quad drawn
++/// from the same rect keep the same pixel. Anti-aliased edges stay exact and
++/// do not write a slot.
++fn snap_selected_device_rect(
++    device_bounds: &DeviceRect,
++    round_edges: EdgeMask,
++    local_bounds: &LayoutRect,
++    snap_group: u64,
++    stick: bool,
++) -> DeviceRect {
++    if round_edges.is_empty() {
++        return *device_bounds;
++    }
++    let local = (
++        bucket_coord(local_bounds.min.x),
++        bucket_coord(local_bounds.min.y),
++        bucket_coord(local_bounds.max.x),
++        bucket_coord(local_bounds.max.y),
++    );
++    let snap = |value: f32, bit: EdgeMask, edge: u32| {
++        if round_edges.contains(bit) {
++            snap_device_edge(
++                value,
++                snap_rect_edge_key(snap_group, SNAP_TAG_RECT, local, edge),
++                stick,
++            )
++        } else {
++            value
++        }
++    };
++    DeviceRect::new(
++        DevicePoint::new(
++            snap(device_bounds.min.x, EdgeMask::LEFT, 0),
++            snap(device_bounds.min.y, EdgeMask::TOP, 1),
++        ),
++        DevicePoint::new(
++            snap(device_bounds.max.x, EdgeMask::RIGHT, 2),
++            snap(device_bounds.max.y, EdgeMask::BOTTOM, 3),
++        ),
++    )
++}
++
+ fn create_quad_primitive(
+     local_bounds: &LayoutRect,
+     local_pattern_rect: &LayoutRect,
+@@ -2706,8 +2771,10 @@
+     local_to_device: Option<&ScaleOffset>,
+     round_edges: EdgeMask,
+     pattern: &Pattern,
++    snap_group: u64,
++    stick: bool,
+ ) -> QuadPrimitive {
+-    let mut bounds;
++    let bounds;
+     let pattern_rect;
+     let pattern_transform;
+     if let Some(local_to_device) = local_to_device {
+@@ -2719,10 +2786,16 @@
+         pattern_rect = local_to_device.map_rect(local_pattern_rect);
+         // A 3px shadow offset at 1.5x is 4.5 device px. Raw round flips that
+         // edge when the mapped value is an ulp either side of the half, so the
+-        // box jumps a pixel on the redraw a keypress causes. Quantize first.
+-        bounds = round_edges
+-            .select(round_device_rect(&device_bounds), device_bounds)
+-            .to_untyped();
++        // box jumps a pixel on the redraw a keypress causes. Quantize first,
++        // and keep the previous pixel while the edge is within 0.05px of the
++        // boundary.
++        bounds = snap_selected_device_rect(
++            &device_bounds,
++            round_edges,
++            local_bounds,
++            snap_group,
++            stick,
++        ).to_untyped();
+ 
+         pattern_transform = local_to_device.inverse();
+     } else {
+@@ -2754,8 +2827,10 @@
+     local_to_device: Option<&ScaleOffset>,
+     round_edges: EdgeMask,
+     pattern: &Pattern,
++    snap_group: u64,
++    stick: bool,
+ ) -> GpuBufferAddress {
+-    let mut bounds;
++    let bounds;
+     let pattern_rect;
+     let pattern_transform;
+     if let Some(local_to_device) = local_to_device {
+@@ -2765,9 +2840,13 @@
+                 .intersection_unchecked(&device_clip_rect);
+         // Capture the pattern rect before rounding: rounding is only meant to
+         // snap vertex coverage to the device grid, not to move the samples.
+-        bounds = round_edges
+-            .select(round_device_rect(&device_bounds), device_bounds)
+-            .to_untyped();
++        bounds = snap_selected_device_rect(
++            &device_bounds,
++            round_edges,
++            local_bounds,
++            snap_group,
++            stick,
++        ).to_untyped();
+         pattern_transform = local_to_device.inverse();
+     } else {
+         pattern_rect = local_pattern_rect.to_untyped();
+--- a/gfx/wr/webrender/src/picture.rs
++++ b/gfx/wr/webrender/src/picture.rs
+@@ -106,7 +106,9 @@
+ use crate::segment::EdgeMask;
+ use api::ImageBufferKind;
+ use crate::clip::{ClipChainInstance, ClipDataStore, ClipNodeId, ClipNodeFlags};
+-use crate::spatial_node::{round_device_pixel, round_device_rect};
++use crate::spatial_node::{
++    round_device_pixel, round_device_rect, snap_device_edge, SnapSlotKey, SNAP_TAG_RELATIVE,
++};
+ use crate::spatial_tree::{SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace};
+ use crate::composite::{tile_kind, CompositeTileSurface, NativeTileId};
+ use crate::composite::{CompositeTileDescriptor, CompositeTile};
+@@ -1656,15 +1658,29 @@
+         }
+     };
+ 
+-    // Compositors expect things to be aligned on device pixels. Logic at a higher level ensures that is
+-    // true, but floating point inaccuracy can sometimes result in small differences, so remove
+-    // them here. Quantize onto the 1/8px grid first, matching `snap_offset`: a value an
+-    // app-unit below n+0.5 (an exact half at fractional DPR) would otherwise round the
+-    // other way from the value it was meant to be and step cached tiles by a pixel.
++    // Compositors expect things to be aligned on device pixels. Logic at a higher
++    // level ensures that is true, but floating point inaccuracy can sometimes
++    // result in small differences, so remove them here. A value within 0.05px of
++    // the rounding boundary keeps the pixel from the previous frame; the slot is
++    // per child node, because children of one scroll share a snap group and do
++    // not share an offset. The node index changes when the scene is rebuilt, which
++    // drops one frame of hysteresis rather than applying a sibling's pixel.
++    let (group, stick) = spatial_tree
++        .get_spatial_node(child_spatial_node_index)
++        .device_snap_params();
++    let child_index = child_spatial_node_index.0 as i32;
+     let offset = scale_offset.offset;
+     scale_offset.offset = Vector2D::new(
+-        round_device_pixel(offset.x),
+-        round_device_pixel(offset.y),
++        snap_device_edge(
++            offset.x,
++            SnapSlotKey { group, tag: SNAP_TAG_RELATIVE, a: child_index, b: 0, c: 0, d: 0 },
++            stick,
++        ),
++        snap_device_edge(
++            offset.y,
++            SnapSlotKey { group, tag: SNAP_TAG_RELATIVE, a: child_index, b: 1, c: 0, d: 0 },
++            stick,
++        ),
+     );
+ 
+     scale_offset
+--- a/gfx/wr/webrender/src/composite.rs
++++ b/gfx/wr/webrender/src/composite.rs
+@@ -7,7 +7,9 @@
+ use api::ColorDepth;
+ use crate::image_source::resolve_image;
+ use crate::picture::ResolvedSurfaceTexture;
+-use crate::spatial_node::round_device_rect;
++use crate::spatial_node::{
++    bucket_coord, mix_snap_group, snap_device_edge, SnapSlotKey, SNAP_TAG_COMPOSITE,
++};
+ use crate::renderer::GpuBufferBuilderF;
+ use euclid::{Box2D, SideOffsets2D};
+ use crate::gpu_types::{ZBufferId, ZBufferIdGenerator};
+@@ -835,7 +837,38 @@
+     ) -> DeviceRect {
+         let transform = &self.transforms[transform_index.0];
+         let mapped: DeviceRect = transform.local_to_device.map_rect(local_rect);
+-        round_device_rect(&mapped)
++        // The local rect identifies the surface. Each edge's slot also carries
++        // the floor of that device edge: it stays put while the edge wobbles
++        // across n+0.5, and a surface placed a pixel away lands in another
++        // bucket. floor(offset) would change in the same frame a *.5 local
++        // rect's edge crosses n+0.5, which is the step this is here to hold.
++        let local = (
++            bucket_coord(local_rect.min.x),
++            bucket_coord(local_rect.min.y),
++            bucket_coord(local_rect.max.x),
++            bucket_coord(local_rect.max.y),
++        );
++        let group = mix_snap_group(local.0, local.1)
++            .wrapping_mul(0x9E3779B97F4A7C15)
++            .wrapping_add(mix_snap_group(local.2, local.3));
++        let snap = |value: f32, edge: u32| {
++            snap_device_edge(
++                value,
++                SnapSlotKey {
++                    group,
++                    tag: SNAP_TAG_COMPOSITE.wrapping_mul(4).wrapping_add(edge),
++                    a: bucket_coord(value),
++                    b: local.0,
++                    c: local.1,
++                    d: local.3,
++                },
++                true,
++            )
++        };
++        DeviceRect::new(
++            DevicePoint::new(snap(mapped.min.x, 0), snap(mapped.min.y, 1)),
++            DevicePoint::new(snap(mapped.max.x, 2), snap(mapped.max.y, 3)),
++        )
+     }
+ 
+     /// Calculate the device-space rect of a local compositor surface rect, normalized
+--- a/gfx/wr/webrender/src/frame_builder.rs
++++ b/gfx/wr/webrender/src/frame_builder.rs
+@@ -9,7 +9,7 @@
+ use crate::clip::{ClipNodeId, ClipStore, ClipTree};
+ use crate::command_buffer::{PrimitiveCommand, CommandBufferList, CommandBufferIndex};
+ use crate::{debug_colors, ChunkPool};
+-use crate::spatial_node::SpatialNodeType;
++use crate::spatial_node::{DeviceSnapFrame, SpatialNodeType};
+ use crate::spatial_tree::{SpatialTree, SpatialNodeIndex};
+ use crate::composite::{CompositorKind, CompositeState, CompositeStatePreallocator};
+ use crate::debug_item::DebugItem;
+@@ -746,6 +746,10 @@
+         minimap_data: FastHashMap<ExternalScrollId, MinimapData>,
+         chunk_pool: Arc<ChunkPool>,
+     ) -> Frame {
++        // One generation for this frame's spatial snaps and primitive snaps.
++        // Hit-testing calls `update_tree` on its own and must not see it, or
++        // it would consume the previous frame's slots before prepare.
++        let _device_snap = DeviceSnapFrame::begin();
+         profile_marker!("BuildFrame");
+ 
+         let mut frame_memory = FrameMemory::new(chunk_pool, stamp.frame_id());
+--- a/gfx/wr/webrender/src/prim_store/text_run.rs
++++ b/gfx/wr/webrender/src/prim_store/text_run.rs
+@@ -16,7 +16,9 @@
+ use crate::renderer::{GpuBufferAddress, GpuBufferBuilderF, MAX_VERTEX_TEXTURE_WIDTH};
+ use crate::resource_cache::ResourceCache;
+ use crate::util::MatrixHelpers;
+-use crate::spatial_node::quantize_device_offset;
++use crate::spatial_node::{
++    bucket_coord, quantize_device_offset, sticky_glyph_axis, SnapSlotKey, SNAP_TAG_GLYPH,
++};
+ use crate::spatial_tree::{SpatialTree, SpatialNodeIndex};
+ 
+ use super::storage;
+@@ -584,12 +586,63 @@
+             // exactly-representable fractions layout produces (x.5, x.875).
+             glyph_offsets.reserve(self.glyphs.len());
+ 
++            // Reuse the previous pen when either the subpixel bias or the
++            // strike bias (0.5) would move this glyph by one pixel and the
++            // quantized pen is still within 0.05px of that boundary. The pen
++            // stored for the shader is the same number the glyph key was built
++            // from, so the two cannot land on opposite sides of the floor.
++            // Animating and zooming runs take the local-raster path above and
++            // do not come through here.
++            let (glyph_group, glyph_stick) = spatial_tree
++                .get_spatial_node(spatial_node_index)
++                .device_snap_params();
++            let pattern_bucket_x = bucket_coord(pattern_rect.min.x);
++            let (x_biases, y_biases): (&'static [f32], &'static [f32]) = match subpx_dir {
++                SubpixelDirection::None => (&[0.5], &[0.5]),
++                SubpixelDirection::Horizontal => (&[0.125, 0.5], &[0.5]),
++                SubpixelDirection::Vertical => (&[0.5], &[0.125, 0.5]),
++                SubpixelDirection::Mixed => (&[0.125, 0.5], &[0.125, 0.5]),
++            };
++
+             scratch.frame.glyph_keys.extend(self.glyphs.iter().map(|src| {
+                 // Exact glyph pen position in absolute device space.
++                let local_point = pattern_rect.min + src.point.to_vector();
+                 let glyph_world = transform
+-                    .transform_point2d(pattern_rect.min + src.point.to_vector())
++                    .transform_point2d(local_point)
+                     .unwrap_or(anchor_world);
+-                let device_pen = glyph_world * dps;
++                let mut device_pen = glyph_world * dps;
++                if glyph_stick {
++                    let local = (
++                        bucket_coord(local_point.x),
++                        bucket_coord(local_point.y),
++                        src.index as i32,
++                        pattern_bucket_x,
++                    );
++                    device_pen.x = sticky_glyph_axis(
++                        device_pen.x,
++                        SnapSlotKey {
++                            group: glyph_group,
++                            tag: SNAP_TAG_GLYPH,
++                            a: local.0,
++                            b: local.1,
++                            c: local.2,
++                            d: local.3,
++                        },
++                        x_biases,
++                    );
++                    device_pen.y = sticky_glyph_axis(
++                        device_pen.y,
++                        SnapSlotKey {
++                            group: glyph_group,
++                            tag: SNAP_TAG_GLYPH + 1,
++                            a: local.0,
++                            b: local.1,
++                            c: local.2,
++                            d: local.3,
++                        },
++                        y_biases,
++                    );
++                }
+ 
+                 glyph_offsets.push(device_pen.to_vector());
+ 

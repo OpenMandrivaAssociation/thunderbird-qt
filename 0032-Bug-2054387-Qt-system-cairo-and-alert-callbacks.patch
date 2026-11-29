@@ -1,0 +1,106 @@
+From c397beccea1fd2d4ed064bca60c2c3d2ed15a6b1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 09:31:30 +0100
+Subject: [PATCH] Bug 2054387 - Qt: link system cairo and implement alert
+ callbacks.
+
+gfxFcPlatformFontList calls system cairo after tree cairo renames its
+symbols. GTK pulls libcairo in through the GTK libraries. Firefox 160
+calls the system alerts backend through ShowAlertWithCallbacks.
+---
+ toolkit/library/moz.build                     |  4 ++
+ .../unixdesktop/nsSystemAlertsServiceQt.cpp   | 56 +++++++++++++++++++
+ 2 files changed, 60 insertions(+)
+
+diff --git a/toolkit/library/moz.build b/toolkit/library/moz.build
+index da72f3158263..6f23939b0088 100644
+--- a/toolkit/library/moz.build
++++ b/toolkit/library/moz.build
+@@ -332,6 +332,10 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "qt" and CONFIG["COMPILE_ENVIRONMENT"]:
+     OS_LIBS += CONFIG["MOZ_QT6_LIBS"]
+     # Fontconfig/FreeType used by gfx for Linux desktop.
+     OS_LIBS += CONFIG["FT2_LIBS"]
++    # gfxFcPlatformFontList calls system cairo for desktop font options.
++    # Tree cairo renames those symbols, so they must come from libcairo.
++    # GTK gets this transitively from MOZ_GTK3_LIBS.
++    OS_LIBS += ["cairo"]
+     # GLib/GIO used by WebRTC portal/desktop capture and other Linux helpers.
+     OS_LIBS += CONFIG["GLIB_LIBS"]
+ 
+diff --git a/toolkit/system/unixdesktop/nsSystemAlertsServiceQt.cpp b/toolkit/system/unixdesktop/nsSystemAlertsServiceQt.cpp
+index 221e9ecf18db..ca480bf9b496 100644
+--- a/toolkit/system/unixdesktop/nsSystemAlertsServiceQt.cpp
++++ b/toolkit/system/unixdesktop/nsSystemAlertsServiceQt.cpp
+@@ -411,6 +411,52 @@ nsresult nsSystemAlertsServiceQt::ShowFreedesktopNotification(
+   return NS_OK;
+ }
+ 
++namespace {
++
++// nsAlertsService calls the system backend with nsIAlertCallbacks. This
++// backend still notifies through the older observer topics.
++class AlertCallbacksToObserver final : public nsIObserver {
++ public:
++  NS_DECL_ISUPPORTS
++
++  explicit AlertCallbacksToObserver(nsIAlertCallbacks* aCallbacks)
++      : mCallbacks(aCallbacks) {}
++
++  NS_IMETHOD Observe(nsISupports* aSubject, const char* aTopic,
++                     const char16_t* /* aData */) override {
++    if (!mCallbacks || !aTopic) {
++      return NS_OK;
++    }
++    if (!strcmp(aTopic, "alertshow")) {
++      return mCallbacks->OnAlertShow();
++    }
++    if (!strcmp(aTopic, "alertclickcallback")) {
++      nsCOMPtr<nsIAlertAction> action = do_QueryInterface(aSubject);
++      return mCallbacks->OnAlertClick(
++          action, nsIAlertCallbacks::ApplicationState::UNKNOWN);
++    }
++    if (!strcmp(aTopic, "alertfinished")) {
++      return mCallbacks->OnAlertFinished();
++    }
++    if (!strcmp(aTopic, "alertsettingscallback")) {
++      return mCallbacks->OnAlertSettings();
++    }
++    if (!strcmp(aTopic, "alertdisablecallback")) {
++      return mCallbacks->OnAlertDisable();
++    }
++    return NS_OK;
++  }
++
++ private:
++  virtual ~AlertCallbacksToObserver() = default;
++
++  nsCOMPtr<nsIAlertCallbacks> mCallbacks;
++};
++
++NS_IMPL_ISUPPORTS(AlertCallbacksToObserver, nsIObserver)
++
++}  // namespace
++
+ NS_IMETHODIMP
+ nsSystemAlertsServiceQt::ShowAlert(nsIAlertNotification* aAlert,
+                                    nsIObserver* aAlertListener) {
+@@ -429,6 +475,16 @@ nsSystemAlertsServiceQt::ShowAlert(nsIAlertNotification* aAlert,
+   return ShowFreedesktopNotification(aAlert, aAlertListener, name);
+ }
+ 
++NS_IMETHODIMP
++nsSystemAlertsServiceQt::ShowAlertWithCallbacks(
++    nsIAlertNotification* aAlert, nsIAlertCallbacks* aAlertCallbacks) {
++  nsCOMPtr<nsIObserver> observer;
++  if (aAlertCallbacks) {
++    observer = new AlertCallbacksToObserver(aAlertCallbacks);
++  }
++  return ShowAlert(aAlert, observer);
++}
++
+ NS_IMETHODIMP
+ nsSystemAlertsServiceQt::CloseAlert(const nsAString& aAlertName,
+                                     bool /*aContextClosed*/) {
+-- 
+2.56.1
+

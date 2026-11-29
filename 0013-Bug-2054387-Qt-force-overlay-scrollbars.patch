@@ -1,0 +1,49 @@
+From fee6689d10bdd21f440cea94f5d1c8e9fb098891 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:01:35 +0100
+Subject: [PATCH] Bug 2054387 - Qt: overlay scrollbars + skip identical
+ compositor size
+
+---
+ widget/qt/QtCompositorWidget.cpp | 3 +++
+ widget/qt/nsLookAndFeel.cpp      | 8 ++++++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/widget/qt/QtCompositorWidget.cpp b/widget/qt/QtCompositorWidget.cpp
+index 916f95917ec4..b2a8b70690f6 100644
+--- a/widget/qt/QtCompositorWidget.cpp
++++ b/widget/qt/QtCompositorWidget.cpp
+@@ -334,6 +334,9 @@ void QtCompositorWidget::NotifyClientSizeChanged(
+     const LayoutDeviceIntSize& aClientSize) {
+   {
+     auto size = mClientSize.Lock();
++    if (*size == aClientSize) {
++      return;
++    }
+     *size = aClientSize;
+   }
+   // Keep Wayland wl_egl_window in sync for EGL window surfaces.
+diff --git a/widget/qt/nsLookAndFeel.cpp b/widget/qt/nsLookAndFeel.cpp
+index c7770a449cab..06a6deacca73 100644
+--- a/widget/qt/nsLookAndFeel.cpp
++++ b/widget/qt/nsLookAndFeel.cpp
+@@ -631,10 +631,14 @@ nsresult nsLookAndFeel::NativeGetInt(IntID aID, int32_t& aResult) {
+       aResult = 1;
+       return NS_OK;
+     case IntID::UseOverlayScrollbars:
+-      aResult = StyleHint(QStyle::SH_ScrollBar_Transient, 0) ? 1 : 0;
++      // Always overlay on desktop Qt. Classic scrollbars take layout width and
++      // appear/disappear when ads/reflows cross the overflow threshold, which
++      // shifts the whole page by ~scrollbar width (or 1 CSS px under scale).
++      // GTK/Firefox-gtk effectively use overlay on modern desktops; match that.
++      aResult = 1;
+       return NS_OK;
+     case IntID::AllowOverlayScrollbarsOverlap:
+-      aResult = 0;
++      aResult = 1;
+       return NS_OK;
+     case IntID::SkipNavigatingDisabledMenuItem:
+       aResult = 1;
+-- 
+2.56.1
+

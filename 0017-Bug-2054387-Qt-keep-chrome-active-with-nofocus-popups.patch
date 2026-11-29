@@ -1,0 +1,65 @@
+From 14059c7017457a09a1c4b4d56c918a6af17da4e0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:01:46 +0100
+Subject: [PATCH] Bug 2054387 - Qt: keep chrome active with no-focus popups;
+ raise dialogs
+
+---
+ widget/qt/nsWindow.cpp | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+index dc1d00207cda..ed6fb0f2baf6 100644
+--- a/widget/qt/nsWindow.cpp
++++ b/widget/qt/nsWindow.cpp
+@@ -472,11 +472,24 @@ void nsWindow::Show(bool aState) {
+     // Match GTK/Windows: always-on-top Media PiP / alerts must not steal
+     // activation. If they do, the originating tab goes inactive, media can
+     // pause, and PiP videocontrols stay on the main page.
++    // Also: Qt::Popup panels with WindowDoesNotAcceptFocus (doorhangers,
++    // tooltips, many TB chrome menus) still cause the parent to lose focus on
++    // KDE/Wayland. Without re-activating the parent, chrome goes inactive
++    // (:-moz-window-inactive) and UI like settings/tabs stops responding while
++    // the window drops behind.
++    const bool isNoFocusPopup =
++        IsPopup() && (mQtWindow->flags() & Qt::WindowDoesNotAcceptFocus);
+     const bool noStealFocus =
+-        mIsAlert || (mAlwaysOnTop && mPiPType != PiPType::DocumentPiP);
++        mIsAlert || isNoFocusPopup ||
++        (mAlwaysOnTop && mPiPType != PiPType::DocumentPiP);
+     if (noStealFocus && mTransientParentWidget &&
+         mTransientParentWidget->mQtWindow) {
+       mTransientParentWidget->mQtWindow->requestActivate();
++    } else if (!IsPopup() && !mIsAlert && ShouldAcceptActivate()) {
++      // New dialogs / top-levels opened from a click must raise on Wayland
++      // (xdg-activation via Qt) or they map behind the parent.
++      mQtWindow->raise();
++      mQtWindow->requestActivate();
+     }
+ #ifdef ACCESSIBILITY
+     if (a11y::ShouldA11yBeEnabled()) {
+@@ -1884,6 +1897,21 @@ void nsWindow::OnFocus(bool aFocus) {
+           }
+         }
+       }
++    } else {
++      // No Qt focus window: often a Qt::WindowDoesNotAcceptFocus popup took
++      // the surface without becoming focusWindow (common on KDE Wayland).
++      // Keep this chrome window active while any of our popups is visible.
++      for (QWindow* win : QGuiApplication::allWindows()) {
++        auto* bridge = qobject_cast<QtWindowBridge*>(win);
++        if (!bridge || !win->isVisible()) {
++          continue;
++        }
++        if (nsWindow* w = bridge->GetWidget()) {
++          if (w->IsPopup() && w->mTransientParentWidget == this) {
++            return;
++          }
++        }
++      }
+     }
+   }
+ 
+-- 
+2.56.1
+

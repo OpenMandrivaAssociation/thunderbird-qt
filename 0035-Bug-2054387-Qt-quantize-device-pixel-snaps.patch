@@ -1,0 +1,196 @@
+From 843024d8f736fc5422493b61ac532cce03c959d0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 15:03:54 +0100
+Subject: [PATCH] Bug 2054387 - Qt: quantize device-pixel snaps before
+ rounding.
+
+The Qt draw compositor blits cached tiles at a rounded device rect. At
+1.5x scale a CSS edge lands on n+0.5, and a few f32 ulps below that tie
+flip round() by one pixel, so the video and captions step. GTK places
+those layers on integer raster pixels. Quantize to 1/128px before
+rounding so the tie stays on the same side. Exact halves are unchanged.
+---
+ gfx/wr/webrender/src/composite.rs    | 20 ++++++++-
+ gfx/wr/webrender/src/picture.rs      | 11 ++++-
+ gfx/wr/webrender/src/spatial_node.rs | 64 +++++++++++++++++++++-------
+ 3 files changed, 76 insertions(+), 19 deletions(-)
+
+diff --git a/gfx/wr/webrender/src/composite.rs b/gfx/wr/webrender/src/composite.rs
+index a08da9ed8391..c2e5c1602045 100644
+--- a/gfx/wr/webrender/src/composite.rs
++++ b/gfx/wr/webrender/src/composite.rs
+@@ -7,6 +7,7 @@ use api::units::*;
+ use api::ColorDepth;
+ use crate::image_source::resolve_image;
+ use crate::picture::ResolvedSurfaceTexture;
++use crate::spatial_node::round_device_pixel;
+ use crate::renderer::GpuBufferBuilderF;
+ use euclid::{Box2D, SideOffsets2D};
+ use crate::gpu_types::{ZBufferId, ZBufferIdGenerator};
+@@ -821,14 +822,29 @@ impl CompositeState {
+         index
+     }
+ 
+-    /// Calculate the device-space rect of a local compositor surface rect
++    /// Calculate the device-space rect of a local compositor surface rect.
++    ///
++    /// The draw compositor blits cached tiles at this rect. Quantize each edge
++    /// before rounding so an edge a few ulps below n+0.5 (a CSS pixel times a
++    /// fractional device scale lands on that tie) cannot flip the blit by a
++    /// pixel against tiles that were not redrawn. Exact n+0.5 is unchanged.
+     pub fn get_device_rect(
+         &self,
+         local_rect: &PictureRect,
+         transform_index: CompositorTransformIndex,
+     ) -> DeviceRect {
+         let transform = &self.transforms[transform_index.0];
+-        transform.local_to_device.map_rect(&local_rect).round()
++        let mapped: DeviceRect = transform.local_to_device.map_rect(local_rect);
++        DeviceRect::new(
++            DevicePoint::new(
++                round_device_pixel(mapped.min.x),
++                round_device_pixel(mapped.min.y),
++            ),
++            DevicePoint::new(
++                round_device_pixel(mapped.max.x),
++                round_device_pixel(mapped.max.y),
++            ),
++        )
+     }
+ 
+     /// Calculate the device-space rect of a local compositor surface rect, normalized
+diff --git a/gfx/wr/webrender/src/picture.rs b/gfx/wr/webrender/src/picture.rs
+index a720107a956b..9b96978b35b4 100644
+--- a/gfx/wr/webrender/src/picture.rs
++++ b/gfx/wr/webrender/src/picture.rs
+@@ -106,6 +106,7 @@ use crate::pattern::filter::BlendFilterPattern;
+ use crate::segment::EdgeMask;
+ use api::ImageBufferKind;
+ use crate::clip::{ClipChainInstance, ClipDataStore, ClipNodeId, ClipNodeFlags};
++use crate::spatial_node::round_device_pixel;
+ use crate::spatial_tree::{SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace};
+ use crate::composite::{tile_kind, CompositeTileSurface, NativeTileId};
+ use crate::composite::{CompositeTileDescriptor, CompositeTile};
+@@ -1657,8 +1658,14 @@ pub fn get_relative_scale_offset(
+ 
+     // Compositors expect things to be aligned on device pixels. Logic at a higher level ensures that is
+     // true, but floating point inaccuracy can sometimes result in small differences, so remove
+-    // them here.
+-    scale_offset.offset = scale_offset.offset.round();
++    // them here. Quantize onto the 1/128px grid first, matching `snap_offset`: a value a few ulps
++    // below n+0.5 (an exact half at fractional DPR, after the f32 round-trip) would otherwise
++    // round the other way from the value it was meant to be and step cached tiles by a pixel.
++    let offset = scale_offset.offset;
++    scale_offset.offset = Vector2D::new(
++        round_device_pixel(offset.x),
++        round_device_pixel(offset.y),
++    );
+ 
+     scale_offset
+ }
+diff --git a/gfx/wr/webrender/src/spatial_node.rs b/gfx/wr/webrender/src/spatial_node.rs
+index e93dcf2db267..7eadca6db271 100644
+--- a/gfx/wr/webrender/src/spatial_node.rs
++++ b/gfx/wr/webrender/src/spatial_node.rs
+@@ -226,16 +226,20 @@ pub struct SpatialNode {
+ }
+ 
+ /// Grid that a device-space offset is quantized to just before it is rounded
+-/// to a device pixel (`snap_offset`, and the `should_snap` round in
+-/// `update_transform`). The display-list builder reconstitutes a
+-/// reference-frame origin as a scrolled-space value plus a re-added (fractional)
+-/// external scroll offset; at large scroll magnitudes that f32 round-trip can
+-/// leave the origin slightly off its intended sub-pixel position (a few of the
+-/// smallest representable float increments, e.g. 201.49994 vs 201.5). That tiny
+-/// error sits on the device-pixel snap tie and flips snapped content +/-1px
+-/// frame-to-frame while scrolling. 1/128 px is far above that float noise yet far
+-/// below a device pixel (about half Gecko's app-unit granularity), so quantizing
+-/// removes the noise without disturbing genuine sub-pixel placement.
++/// to a device pixel (`snap_offset`, the `should_snap` round in
++/// `update_transform`, `get_relative_scale_offset`, and `get_device_rect`).
++/// The display-list builder reconstitutes a reference-frame origin as a
++/// scrolled-space value plus a re-added (fractional) external scroll offset; at
++/// large scroll magnitudes that f32 round-trip can leave the origin slightly
++/// off its intended sub-pixel position (a few of the smallest representable
++/// float increments, e.g. 201.49994 vs 201.5). That tiny error sits on the
++/// device-pixel snap tie and flips snapped content +/-1px frame-to-frame.
++/// Fractional device scales hit the same tie: a CSS edge times 1.5 is n+0.5,
++/// and the draw compositor blits cached tiles at the rounded device rect, so
++/// the flip translates the tile against pixels that were not redrawn. 1/128 px
++/// is far above that float noise yet far below a device pixel (about half
++/// Gecko's app-unit granularity), so quantizing removes the noise without
++/// disturbing genuine sub-pixel placement.
+ ///
+ /// This is only ever applied to device-space values that are about to be
+ /// rounded. A reference frame's local origin is left exact: under a scaled
+@@ -244,10 +248,17 @@ pub struct SpatialNode {
+ /// would visibly shift by it.
+ const DEVICE_OFFSET_QUANTUM: f32 = 1.0 / 128.0;
+ 
+-fn quantize_device_offset(value: f32) -> f32 {
++pub(crate) fn quantize_device_offset(value: f32) -> f32 {
+     (value / DEVICE_OFFSET_QUANTUM).round() * DEVICE_OFFSET_QUANTUM
+ }
+ 
++/// Round to a device pixel after quantizing, so a value a few ulps below n+0.5
++/// takes the same side of the tie as n+0.5. Exact halves are unchanged
++/// (`f32::round` stays half-away-from-zero).
++pub(crate) fn round_device_pixel(value: f32) -> f32 {
++    quantize_device_offset(value).round()
++}
++
+ /// Snap an offset to be incorporated into a transform, where the local space
+ /// may be considered the world space. We assume raster scale is 1.0, which
+ /// may not always be correct if there are intermediate surfaces used, however
+@@ -264,8 +275,8 @@ fn snap_offset<OffsetUnits, ScaleUnits>(
+     // composite offset; that offset must still be snapped here so the slice
+     // composites on an integer boundary. Scroll slices already land integer
+     // (their sampled offset is pre-snapped); sticky slices rely on this.
+-    let snapped_x = quantize_device_offset(offset.x * scale.x).round();
+-    let snapped_y = quantize_device_offset(offset.y * scale.y).round();
++    let snapped_x = round_device_pixel(offset.x * scale.x);
++    let snapped_y = round_device_pixel(offset.y * scale.y);
+     Vector2D::new(
+         if scale.x != 0.0 { snapped_x / scale.x } else { offset.x },
+         if scale.y != 0.0 { snapped_y / scale.y } else { offset.y },
+@@ -505,8 +516,8 @@ impl SpatialNode {
+                             cs_scale_offset = scale_offset.then(&state.coordinate_system_relative_scale_offset);
+                             if let ReferenceFrameKind::Transform { should_snap: true, .. } = info.kind {
+                                 cs_scale_offset.offset = Vector2D::new(
+-                                    quantize_device_offset(cs_scale_offset.offset.x).round(),
+-                                    quantize_device_offset(cs_scale_offset.offset.y).round(),
++                                    round_device_pixel(cs_scale_offset.offset.x),
++                                    round_device_pixel(cs_scale_offset.offset.y),
+                                 );
+                             }
+                         }
+@@ -1121,3 +1132,26 @@ fn test_cst_perspective_relative_sticky() {
+     let world_transform = st.get_world_transform(ref_frame).into_transform().cast_unit();
+     assert!(world_transform.approx_eq(&transform));
+ }
++
++#[test]
++fn quantize_keeps_half_pixel_ties_stable() {
++    // A few ulps below n+0.5 is float noise on a fractional device-pixel
++    // boundary (CSS px * 1.5, or a scrolled origin round-trip). It must round
++    // the same way as the exact half, or cached tiles step by a pixel.
++    let near = quantize_device_offset(100.49994);
++    assert!(
++        (near - 100.5).abs() < 1.0e-5,
++        "quantized offset was {}",
++        near
++    );
++    assert_eq!(round_device_pixel(100.49994), 101.0);
++    assert_eq!(round_device_pixel(100.50006), 101.0);
++    // Exact halves keep half-away-from-zero, including the negative tie.
++    assert_eq!(quantize_device_offset(100.5), 100.5);
++    assert_eq!(round_device_pixel(-0.5), -1.0);
++    assert_eq!(round_device_pixel(-75.5), -76.0);
++    // Values clearly off the tie stay on their original side.
++    assert_eq!(round_device_pixel(100.4), 100.0);
++    assert_eq!(round_device_pixel(10.2), 10.0);
++    assert_eq!(round_device_pixel(0.4), 0.0);
++}
+-- 
+2.56.1
+

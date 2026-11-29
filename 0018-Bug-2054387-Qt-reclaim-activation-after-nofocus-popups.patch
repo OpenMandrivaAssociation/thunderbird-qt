@@ -1,0 +1,299 @@
+From eb4454948261323778e8d508dea59565a9832ea8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Tue, 24 Nov 2026 07:01:48 +0100
+Subject: [PATCH] Bug 2054387 - Qt: reclaim activation after no-focus popup
+ lifecycle
+
+---
+ widget/qt/QtWindowBridge.cpp |  11 ++++
+ widget/qt/nsWindow.cpp       | 120 ++++++++++++++++++++++++++++++++---
+ widget/qt/nsWindow.h         |  15 +++++
+ 3 files changed, 138 insertions(+), 8 deletions(-)
+
+diff --git a/widget/qt/QtWindowBridge.cpp b/widget/qt/QtWindowBridge.cpp
+index 09164500962e..ec0fb67fe862 100644
+--- a/widget/qt/QtWindowBridge.cpp
++++ b/widget/qt/QtWindowBridge.cpp
+@@ -196,6 +196,13 @@ bool QtWindowBridge::event(QEvent* aEvent) {
+       // render half-size and blurry on HiDPI.
+       mWidget->OnScalePossiblyChanged();
+       return QWindow::event(aEvent);
++    case QEvent::WindowActivate:
++      // Stacking/activation change (Wayland xdg_activation), not keyboard focus.
++      mWidget->OnWindowActivation(true);
++      break;
++    case QEvent::WindowDeactivate:
++      mWidget->OnWindowActivation(false);
++      break;
+     default:
+       break;
+   }
+@@ -265,6 +272,9 @@ void QtWindowBridge::focusOutEvent(QFocusEvent* aEvent) {
+ 
+ void QtWindowBridge::keyPressEvent(QKeyEvent* aEvent) {
+   if (mWidget) {
++    if (mWidget->ShouldAcceptActivate()) {
++      mWidget->NotePopupInteraction();
++    }
+     mWidget->OnKeyEvent(aEvent, true);
+   }
+   QWindow::keyPressEvent(aEvent);
+@@ -281,6 +291,7 @@ void QtWindowBridge::mousePressEvent(QMouseEvent* aEvent) {
+   // Activate only windows that should own chrome focus. Popups, Media PiP and
+   // alerts must not steal activation (tab goes inactive, media pauses, etc.).
+   if (mWidget && mWidget->ShouldAcceptActivate()) {
++    mWidget->NotePopupInteraction();
+     requestActivate();
+   }
+   if (mWidget) {
+diff --git a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+index ed6fb0f2baf6..a141d29bb22c 100644
+--- a/widget/qt/nsWindow.cpp
++++ b/widget/qt/nsWindow.cpp
+@@ -68,10 +68,12 @@ static bool QtHardwarePresentAllowed() {
+ #include <QMimeData>
+ #include <QFont>
+ #include <QMouseEvent>
++#include <QPointer>
+ #include <QRegion>
+ #include <QScreen>
+ #include <QSize>
+ #include <QSurfaceFormat>
++#include <QTimer>
+ #include <QUrl>
+ #include <QVariant>
+ #include <QWheelEvent>
+@@ -475,21 +477,21 @@ void nsWindow::Show(bool aState) {
+     // Also: Qt::Popup panels with WindowDoesNotAcceptFocus (doorhangers,
+     // tooltips, many TB chrome menus) still cause the parent to lose focus on
+     // KDE/Wayland. Without re-activating the parent, chrome goes inactive
+-    // (:-moz-window-inactive) and UI like settings/tabs stops responding while
+-    // the window drops behind.
++    // (:-moz-window-inactive) and the surface is restacked behind other apps.
+     const bool isNoFocusPopup =
+         IsPopup() && (mQtWindow->flags() & Qt::WindowDoesNotAcceptFocus);
+     const bool noStealFocus =
+         mIsAlert || isNoFocusPopup ||
+         (mAlwaysOnTop && mPiPType != PiPType::DocumentPiP);
+-    if (noStealFocus && mTransientParentWidget &&
+-        mTransientParentWidget->mQtWindow) {
+-      mTransientParentWidget->mQtWindow->requestActivate();
++    if (noStealFocus && mTransientParentWidget) {
++      mTransientParentWidget->NotePopupInteraction();
++      mTransientParentWidget->ReclaimActivation();
++      mTransientParentWidget->ScheduleReclaimActivation();
+     } else if (!IsPopup() && !mIsAlert && ShouldAcceptActivate()) {
+       // New dialogs / top-levels opened from a click must raise on Wayland
+       // (xdg-activation via Qt) or they map behind the parent.
+-      mQtWindow->raise();
+-      mQtWindow->requestActivate();
++      ReclaimActivation();
++      ScheduleReclaimActivation();
+     }
+ #ifdef ACCESSIBILITY
+     if (a11y::ShouldA11yBeEnabled()) {
+@@ -500,7 +502,20 @@ void nsWindow::Show(bool aState) {
+     if (mWaylandVsyncSource) {
+       mWaylandVsyncSource->DisableVSyncSource();
+     }
++    // Closing a no-focus popup (e.g. TB hamburger → Settings) is the usual
++    // demotion trigger on KDE/Wayland: focus goes null after unmap and the
++    // compositor lowers the parent. Reclaim before and after hide.
++    const bool isNoFocusPopup =
++        IsPopup() && mQtWindow &&
++        (mQtWindow->flags() & Qt::WindowDoesNotAcceptFocus);
++    if ((isNoFocusPopup || mIsAlert) && mTransientParentWidget) {
++      mTransientParentWidget->NotePopupInteraction();
++      mTransientParentWidget->ReclaimActivation();
++    }
+     mQtWindow->hide();
++    if ((isNoFocusPopup || mIsAlert) && mTransientParentWidget) {
++      mTransientParentWidget->ScheduleReclaimActivation();
++    }
+   }
+ }
+ 
+@@ -819,6 +834,46 @@ bool nsWindow::ShouldAcceptActivate() const {
+   return true;
+ }
+ 
++void nsWindow::ReclaimActivation() {
++  if (!mQtWindow || mIsDestroyed || !mIsVisible || !ShouldAcceptActivate()) {
++    return;
++  }
++  // raise() + requestActivate(): on KDE/Wayland, skipping Gecko's
++  // WindowDeactivated is not enough — the compositor has already restacked
++  // the surface behind other apps when a no-focus popup mapped/unmapped.
++  mQtWindow->raise();
++  mQtWindow->requestActivate();
++}
++
++void nsWindow::ScheduleReclaimActivation() {
++  if (!mQtWindow || mIsDestroyed || !ShouldAcceptActivate()) {
++    return;
++  }
++  // Run after the current Wayland configure/focus sequence so the token and
++  // stacking update apply on top of the popup map/unmap.
++  QPointer<QtWindowBridge> weak = mQtWindow.get();
++  QTimer::singleShot(0, mQtWindow.get(), [weak]() {
++    if (!weak) {
++      return;
++    }
++    if (nsWindow* w = weak->GetWidget()) {
++      w->ReclaimActivation();
++    }
++  });
++}
++
++void nsWindow::NotePopupInteraction() {
++  // Long enough to cover app-menu click → hide → openPreferencesTab() on TB,
++  // short enough not to fight a real user switch to another app for long.
++  mIgnoreDeactivationUntil =
++      mozilla::TimeStamp::Now() + mozilla::TimeDuration::FromMilliseconds(750);
++}
++
++bool nsWindow::ShouldSuppressDeactivation() const {
++  return !mIgnoreDeactivationUntil.IsNull() &&
++         mozilla::TimeStamp::Now() < mIgnoreDeactivationUntil;
++}
++
+ void nsWindow::ApplyWindowDecoration(BorderStyle aStyle) {
+   if (!mQtWindow || mWindowType == WindowType::Popup) {
+     return;
+@@ -1882,17 +1937,28 @@ void nsWindow::OnFocus(bool aFocus) {
+     if (aFocus && mTransientParentWidget) {
+       // Keep the parent browser marked active while the popup is focused
+       // (menus that accept focus for keyboard navigation).
++      mTransientParentWidget->NotePopupInteraction();
+       mTransientParentWidget->DispatchActivateEvent(true);
++      mTransientParentWidget->ReclaimActivation();
+     }
+     return;
+   }
+ 
+   if (!aFocus) {
++    auto keepActiveAndReclaim = [this]() {
++      // Skipping WindowDeactivated alone leaves the surface demoted on KWin;
++      // actively reclaim stacking/activation for the chrome window.
++      NotePopupInteraction();
++      ReclaimActivation();
++      ScheduleReclaimActivation();
++    };
++
+     // Focus moved to one of our popups — do not deactivate the browser.
+     if (QWindow* focused = QGuiApplication::focusWindow()) {
+       if (auto* bridge = qobject_cast<QtWindowBridge*>(focused)) {
+         if (nsWindow* w = bridge->GetWidget()) {
+           if (w->IsPopup() && w->mTransientParentWidget == this) {
++            keepActiveAndReclaim();
+             return;
+           }
+         }
+@@ -1900,7 +1966,8 @@ void nsWindow::OnFocus(bool aFocus) {
+     } else {
+       // No Qt focus window: often a Qt::WindowDoesNotAcceptFocus popup took
+       // the surface without becoming focusWindow (common on KDE Wayland).
+-      // Keep this chrome window active while any of our popups is visible.
++      // Keep this chrome window active while any of our popups is visible, or
++      // for a short time after a popup was shown/hidden (menu → Settings).
+       for (QWindow* win : QGuiApplication::allWindows()) {
+         auto* bridge = qobject_cast<QtWindowBridge*>(win);
+         if (!bridge || !win->isVisible()) {
+@@ -1908,10 +1975,15 @@ void nsWindow::OnFocus(bool aFocus) {
+         }
+         if (nsWindow* w = bridge->GetWidget()) {
+           if (w->IsPopup() && w->mTransientParentWidget == this) {
++            keepActiveAndReclaim();
+             return;
+           }
+         }
+       }
++      if (ShouldSuppressDeactivation()) {
++        keepActiveAndReclaim();
++        return;
++      }
+     }
+   }
+ 
+@@ -1928,6 +2000,38 @@ void nsWindow::OnFocus(bool aFocus) {
+   }
+ }
+ 
++void nsWindow::OnWindowActivation(bool aActive) {
++  // Activation (stacking / xdg_activation) is distinct from keyboard focus on
++  // Wayland. A no-focus popup can leave us deactivated without a useful
++  // focusWindow(); reclaim while we still own the interaction.
++  if (IsPopup() || mIsAlert || !ShouldAcceptActivate()) {
++    return;
++  }
++  if (aActive) {
++    DispatchActivateEvent(true);
++    return;
++  }
++  if (ShouldSuppressDeactivation()) {
++    ReclaimActivation();
++    ScheduleReclaimActivation();
++    return;
++  }
++  for (QWindow* win : QGuiApplication::allWindows()) {
++    auto* bridge = qobject_cast<QtWindowBridge*>(win);
++    if (!bridge || !win->isVisible()) {
++      continue;
++    }
++    if (nsWindow* w = bridge->GetWidget()) {
++      if (w->IsPopup() && w->mTransientParentWidget == this) {
++        NotePopupInteraction();
++        ReclaimActivation();
++        ScheduleReclaimActivation();
++        return;
++      }
++    }
++  }
++}
++
+ static Modifiers QtModifiers(Qt::KeyboardModifiers aMods) {
+   Modifiers mods = MODIFIER_NONE;
+   if (aMods & Qt::ShiftModifier) {
+diff --git a/widget/qt/nsWindow.h b/widget/qt/nsWindow.h
+index 465cf1cbfc41..743a80a80c4a 100644
+--- a/widget/qt/nsWindow.h
++++ b/widget/qt/nsWindow.h
+@@ -112,6 +112,16 @@ class nsWindow final : public nsIWidget {
+   // True when this window may become the active chrome window (not PiP/alert).
+   bool ShouldAcceptActivate() const;
+ 
++  // Raise + requestActivate for chrome windows. Used when no-focus popups
++  // (app menus, doorhangers) would otherwise leave the parent demoted on
++  // KDE/Wayland after the popup maps or unmaps.
++  void ReclaimActivation();
++  // Same, deferred to the next event-loop turn (after Wayland map/unmap).
++  void ScheduleReclaimActivation();
++  // Suppress Gecko deactivation + reclaim for a short window (popup lifecycle).
++  void NotePopupInteraction();
++  bool ShouldSuppressDeactivation() const;
++
+   void OnExpose();
+   void OnResize(int aWidth, int aHeight);
+   void OnMove(int aX, int aY);
+@@ -122,6 +132,8 @@ class nsWindow final : public nsIWidget {
+   // aOldState / aNewState are Qt::WindowStates bitfields.
+   void OnWindowStateChanged(int aOldState, int aNewState);
+   void OnFocus(bool aFocus);
++  // QEvent::WindowActivate / WindowDeactivate (stacking), separate from focus.
++  void OnWindowActivation(bool aActive);
+   void OnKeyEvent(QKeyEvent* aEvent, bool aDown);
+   void OnMouseEvent(QMouseEvent* aEvent, bool aDown);
+   void OnMouseMove(QMouseEvent* aEvent);
+@@ -248,6 +260,9 @@ class nsWindow final : public nsIWidget {
+   int32_t mClickCount = 0;
+   LayoutDeviceIntPoint mLastClickPoint;
+   mozilla::TimeStamp mLastClickTime;
++  // While set in the future, focus/activation loss from no-focus popups
++  // (TB app menu → Settings, doorhangers) must not demote this chrome window.
++  mozilla::TimeStamp mIgnoreDeactivationUntil;
+ 
+ #ifdef ACCESSIBILITY
+   RefPtr<mozilla::a11y::LocalAccessible> mRootAccessible;
+-- 
+2.56.1
+

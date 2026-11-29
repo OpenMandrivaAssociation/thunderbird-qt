@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bernhard=20Rosenkr=C3=A4nzer?= <bero@lindev.ch>
+Date: Sat, 28 Nov 2026 15:20:00 +0100
+Subject: [PATCH] Bug 2054387 - Qt: do not dispatch popup mouse events twice.
+
+Qt delivers a mouse event to the active Qt::Popup and, when that popup
+ignores it, also to the window under the pointer. Both became Gecko
+events. Click synthesis then used the popup and the real target, so the
+click landed on <body>. The tab close button did nothing while the hover
+preview (pointer-events:none, still a Qt::Popup) was open. Ignore events
+outside a popup's input region, accept events inside it, and roll menus
+up from the window under the pointer the way GTK does.
+
+diff -Naur a/widget/qt/QtWindowBridge.cpp b/widget/qt/QtWindowBridge.cpp
+--- a/widget/qt/QtWindowBridge.cpp
++++ b/widget/qt/QtWindowBridge.cpp
+@@ -329,9 +329,28 @@
+ }
+ 
+ void QtWindowBridge::mousePressEvent(QMouseEvent* aEvent) {
++  if (!mWidget) {
++    QWindow::mousePressEvent(aEvent);
++    return;
++  }
++  // Qt forwards every mouse event to the active Qt::Popup, then also delivers
++  // it to the window under the pointer when the popup ignores it. Dispatching
++  // both makes the synthesized click land on their common ancestor (<body>),
++  // so the tab close button does nothing while the hover preview is open.
++  // A popup that does not contain the point must not enter Gecko. The window
++  // under the pointer rolls the popup up, the same way GTK does.
++  if (mWidget->IsPopup()) {
++    if (!mWidget->PopupTakesMouse(aEvent->position())) {
++      aEvent->ignore();
++      return;
++    }
++  } else if (mWidget->CheckForRollup(aEvent->globalPosition(), false)) {
++    aEvent->accept();
++    return;
++  }
+   // Activate only windows that should own chrome focus. Popups, Media PiP and
+   // alerts must not steal activation (tab goes inactive, media pauses, etc.).
+-  if (mWidget && mWidget->ShouldAcceptActivate()) {
++  if (mWidget->ShouldAcceptActivate()) {
+     mWidget->NoteUserInput();
+     // Defensive: a stuck WindowTransparentForInput after a modal makes the
+     // whole surface (including CSD close) ignore pointer events.
+@@ -345,29 +364,68 @@
+       requestActivate();
+     }
+   }
+-  if (mWidget) {
+-    mWidget->OnMouseEvent(aEvent, true);
++  mWidget->OnMouseEvent(aEvent, true);
++  if (mWidget->IsPopup()) {
++    aEvent->accept();
++    return;
+   }
+   QWindow::mousePressEvent(aEvent);
+ }
+ 
+ void QtWindowBridge::mouseReleaseEvent(QMouseEvent* aEvent) {
+-  if (mWidget) {
++  if (!mWidget) {
++    QWindow::mouseReleaseEvent(aEvent);
++    return;
++  }
++  if (mWidget->IsPopup()) {
++    if (!mWidget->PopupTakesMouse(aEvent->position())) {
++      aEvent->ignore();
++      return;
++    }
+     mWidget->OnMouseEvent(aEvent, false);
++    aEvent->accept();
++    return;
+   }
++  mWidget->OnMouseEvent(aEvent, false);
+   QWindow::mouseReleaseEvent(aEvent);
+ }
+ 
+ void QtWindowBridge::mouseMoveEvent(QMouseEvent* aEvent) {
+-  if (mWidget) {
++  if (!mWidget) {
++    QWindow::mouseMoveEvent(aEvent);
++    return;
++  }
++  if (mWidget->IsPopup()) {
++    if (!mWidget->PopupTakesMouse(aEvent->position())) {
++      aEvent->ignore();
++      return;
++    }
+     mWidget->OnMouseMove(aEvent);
++    aEvent->accept();
++    return;
+   }
++  mWidget->OnMouseMove(aEvent);
+   QWindow::mouseMoveEvent(aEvent);
+ }
+ 
+ void QtWindowBridge::wheelEvent(QWheelEvent* aEvent) {
+-  if (mWidget) {
+-    mWidget->OnWheelEvent(aEvent);
++  if (!mWidget) {
++    QWindow::wheelEvent(aEvent);
++    return;
++  }
++  if (mWidget->IsPopup()) {
++    if (!mWidget->PopupTakesMouse(aEvent->position())) {
++      aEvent->ignore();
++      return;
++    }
++  } else if (mWidget->CheckForRollup(aEvent->globalPosition(), true)) {
++    aEvent->accept();
++    return;
++  }
++  mWidget->OnWheelEvent(aEvent);
++  if (mWidget->IsPopup()) {
++    aEvent->accept();
++    return;
+   }
+   QWindow::wheelEvent(aEvent);
+ }
+diff -Naur a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+--- a/widget/qt/nsWindow.cpp
++++ b/widget/qt/nsWindow.cpp
+@@ -32,6 +32,7 @@
+ #include "nsIDragSession.h"
+ #include "nsIScreen.h"
+ #include "nsIScreenManager.h"
++#include "nsIRollupListener.h"
+ #include "nsIWidgetListener.h"
+ #include "nsServiceManagerUtils.h"
+ #include "nsString.h"
+@@ -78,6 +79,7 @@
+ #include <QInputMethodEvent>
+ #include <QInputMethodQueryEvent>
+ #include <QKeyEvent>
++#include <QRect>
+ #include <QMimeData>
+ #include <QFont>
+ #include <QMouseEvent>
+@@ -2536,6 +2538,94 @@
+   }
+ }
+ 
++bool nsWindow::PopupTakesMouse(const QPointF& aLocalDip) const {
++  if (!IsPopup() || !mQtWindow || mInputRegion.mFullyTransparent) {
++    return false;
++  }
++  const double dpr = std::max(DevicePixelRatio(), 1.0);
++  const int margin =
++      mInputRegion.mMargin > 0
++          ? std::max(0, int(std::lround(double(mInputRegion.mMargin) / dpr)))
++          : 0;
++  const int width = mQtWindow->width() - 2 * margin;
++  const int height = mQtWindow->height() - 2 * margin;
++  if (width <= 0 || height <= 0) {
++    return false;
++  }
++  const QRect input(margin, margin, width, height);
++  return input.contains(aLocalDip.toPoint());
++}
++
++static bool GlobalPointInPopupInput(nsWindow* aWindow,
++                                     const QPointF& aGlobalDip) {
++  if (!aWindow) {
++    return false;
++  }
++  QtWindowBridge* window = aWindow->GetQtWindow();
++  if (!window || !window->isVisible()) {
++    return false;
++  }
++  return aWindow->PopupTakesMouse(window->mapFromGlobal(aGlobalDip));
++}
++
++bool nsWindow::CheckForRollup(const QPointF& aGlobalDip, bool aIsWheel) {
++  nsIRollupListener* rollupListener = GetActiveRollupListener();
++  if (!rollupListener) {
++    return false;
++  }
++  nsCOMPtr<nsIWidget> rollupWidget = rollupListener->GetRollupWidget();
++  if (!rollupWidget) {
++    return false;
++  }
++  // A click inside the popup (not its transparent shadow) belongs to it.
++  if (!aIsWheel &&
++      GlobalPointInPopupInput(FromWidget(rollupWidget), aGlobalDip)) {
++    return false;
++  }
++
++  bool consume = false;
++  if (aIsWheel) {
++    consume = rollupListener->ShouldConsumeOnMouseWheelEvent();
++    if (!rollupListener->ShouldRollupOnMouseWheelEvent()) {
++      return consume;
++    }
++  }
++
++  nsIRollupListener::RollupOptions options;
++  LayoutDeviceIntPoint point;
++  if (!aIsWheel) {
++    AutoTArray<nsIWidget*, 5> widgetChain;
++    const uint32_t sameTypeCount =
++        rollupListener->GetSubmenuWidgetChain(&widgetChain);
++    for (uint32_t i = 0; i < widgetChain.Length(); ++i) {
++      nsIWidget* widget = widgetChain[i];
++      if (!widget) {
++        continue;
++      }
++      if (!GlobalPointInPopupInput(FromWidget(widget), aGlobalDip)) {
++        continue;
++      }
++      // Inside a menu of the same chain: keep it open. Inside a different
++      // popup higher in the chain: close only the same-type popups.
++      if (i < sameTypeCount) {
++        return consume;
++      }
++      options.mCount = sameTypeCount;
++      break;
++    }
++    point = QtDipToDevice(aGlobalDip);
++    options.mPoint = &point;
++  }
++
++  if (mSizeMode == nsSizeMode_Minimized) {
++    options.mAllowAnimations = nsIRollupListener::AllowAnimations::No;
++  }
++  if (rollupListener->Rollup(options)) {
++    consume = true;
++  }
++  return consume;
++}
++
+ static mozilla::MouseButton QtButton(Qt::MouseButton aButton) {
+   switch (aButton) {
+     case Qt::LeftButton:
+diff -Naur a/widget/qt/nsWindow.h b/widget/qt/nsWindow.h
+--- a/widget/qt/nsWindow.h
++++ b/widget/qt/nsWindow.h
+@@ -148,6 +148,12 @@
+   void OnMouseEvent(QMouseEvent* aEvent, bool aDown);
+   void OnMouseMove(QMouseEvent* aEvent);
+   void OnWheelEvent(QWheelEvent* aEvent);
++  // Widget-local DIPs. False for pointer-events:none popups and for the
++  // shadow outside the input margin. Qt forwards every parent mouse event
++  // to the active Qt::Popup; those must not be dispatched into Gecko.
++  bool PopupTakesMouse(const QPointF& aLocalDip) const;
++  // Match GTK CheckForRollup. True means the caller must not dispatch.
++  bool CheckForRollup(const QPointF& aGlobalDip, bool aIsWheel);
+   bool OnClose();
+   void OnInputMethodEvent(QInputMethodEvent* aEvent);
+   void OnInputMethodQuery(QInputMethodQueryEvent* aEvent);
