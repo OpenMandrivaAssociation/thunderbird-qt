@@ -12,7 +12,6 @@
 %define tb_appid \{3550f703-e582-4d05-9a08-453d09bdfdc6\}
 %define tb_langdir %{_datadir}/mozilla/extensions/%{tb_appid}
 %define mozillalibdir %{_libdir}/%{name}-%{version}
-%define pluginsdir %{_libdir}/mozilla/plugins
 
 # libxul.so is provided by libxulrunnner2.0.
 %global __requires_exclude libxul.so
@@ -789,7 +788,6 @@ fi
 %{_liconsdir}/%{name}.png
 %{_datadir}/applications/%{name}.desktop
 %{mozillalibdir}
-%dir %{_libdir}/mozilla
 %dir %{_datadir}/mozilla
 %dir %{_datadir}/mozilla/extensions
 %dir %{tb_langdir}
