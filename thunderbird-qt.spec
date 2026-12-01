@@ -232,7 +232,7 @@
 # Locales
 %{expand:%(for lang in %{langlist}; do echo "%%global locale_$lang $(echo $lang | cut -d _ -f 1) "; done)}
 
-%define beta b2
+%define beta b3
 
 Summary:	Qt port of the Thunderbird email client
 Name:		thunderbird-qt
