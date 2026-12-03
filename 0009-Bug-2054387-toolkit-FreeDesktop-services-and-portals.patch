@@ -41,9 +41,9 @@ Differential Revision: https://phabricator.services.mozilla.com/D311743
  toolkit/system/unixdesktop/moz.build          |   45 +
  .../unixdesktop/nsSystemAlertsServiceQt.cpp   |  560 ++++++
  .../unixdesktop/nsSystemAlertsServiceQt.h     |   62 +
- .../unixdesktop/nsUnixDesktopService.cpp      | 1741 +++++++++++++++++
+ .../unixdesktop/nsUnixDesktopService.cpp      | 1736 +++++++++++++++++
  .../system/unixdesktop/nsUnixDesktopService.h |   29 +
- 34 files changed, 4820 insertions(+), 668 deletions(-)
+ 34 files changed, 4815 insertions(+), 668 deletions(-)
  create mode 100644 image/decoders/icon/qt/moz.build
  create mode 100644 image/decoders/icon/qt/nsIconChannel.cpp
  create mode 100644 image/decoders/icon/qt/nsIconChannel.h
@@ -4400,7 +4400,7 @@ new file mode 100644
 index 000000000000..9adfa69b92d4
 --- /dev/null
 +++ b/toolkit/system/unixdesktop/nsUnixDesktopService.cpp
-@@ -0,0 +1,1741 @@
+@@ -0,0 +1,1736 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -5352,10 +5352,12 @@ index 000000000000..9adfa69b92d4
 +    return NS_OK;
 +  }
 +  // Prefer KDE kioclient when on Plasma — uses KIO and respects KDE defaults.
++  // The opener is "exec". "open" is not a command (Plasma 5 and 6); kioclient
++  // exits 1, and startDetached still reports success, so xdg-open was skipped.
 +  if (IsKdeDesktop() && CommandExists("kioclient")) {
 +    nsTArray<nsCString> argv;
 +    argv.AppendElement("kioclient"_ns);
-+    argv.AppendElement("open"_ns);
++    argv.AppendElement("exec"_ns);
 +    argv.AppendElement(nsCString(aUriOrPath));
 +    if (NS_SUCCEEDED(RunProcessDetached(argv))) {
 +      return NS_OK;
@@ -5384,16 +5386,9 @@ index 000000000000..9adfa69b92d4
 +static nsresult LaunchDesktopEntry(const DesktopEntry& aEntry,
 +                                   const nsACString& aUriOrPath,
 +                                   bool aIsFilePath) {
-+  if (IsKdeDesktop() && CommandExists("kioclient") && !aEntry.path.IsEmpty()) {
-+    nsTArray<nsCString> argv;
-+    argv.AppendElement("kioclient"_ns);
-+    argv.AppendElement("exec"_ns);
-+    argv.AppendElement(aEntry.path);
-+    argv.AppendElement(nsCString(aUriOrPath));
-+    if (NS_SUCCEEDED(RunProcessDetached(argv))) {
-+      return NS_OK;
-+    }
-+  }
++  // Do not use `kioclient exec <desktop-file> <url>`. That command treats the
++  // desktop file as the URL and the real URL as a MIME type, so the chosen
++  // application starts without the link. Expand Exec (%u/%U) instead.
 +  return ExpandAndLaunchExec(aEntry.exec, aEntry.name, aEntry.icon, aEntry.path,
 +                             aUriOrPath, aIsFilePath);
 +}
