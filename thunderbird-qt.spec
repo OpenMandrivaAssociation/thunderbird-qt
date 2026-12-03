@@ -232,7 +232,7 @@
 # Locales
 %{expand:%(for lang in %{langlist}; do echo "%%global locale_$lang $(echo $lang | cut -d _ -f 1) "; done)}
 
-%define beta b3
+%define beta b4
 
 Summary:	Qt port of the Thunderbird email client
 Name:		thunderbird-qt
@@ -377,6 +377,10 @@ Patch143:	0045-Bug-2054387-Qt-do-not-double-dispatch-popup-mouse.patch
 # Thunderbird-only. These touch comm/mail and must not be copied onto Firefox.
 Patch144:	0016-Bug-2054387-Thunderbird-Qt-shell-service-and-themes.patch
 Patch145:	0046-Bug-2054387-Thunderbird-thread-pane-stable-row-heights.patch
+# Header-bar colors were snapshotted before QApplication (white on white),
+# and the Wayland appmenu protocol hid the in-window menubar with no panel
+# applet to replace it. Safe to copy onto Firefox.
+Patch146:	0047-Bug-2054387-Qt-restore-chrome-colors-and-menubar.patch
 # Do not prompt to become the default mail client on first launch.
 Patch201:	mozilla-thunderbird-default-mailer.patch
 

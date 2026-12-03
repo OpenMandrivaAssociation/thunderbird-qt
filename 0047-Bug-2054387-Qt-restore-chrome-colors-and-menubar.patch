@@ -1,0 +1,136 @@
+From: OpenMandriva <packager@openmandriva.org>
+Subject: [PATCH] Bug 2054387 - Qt: restore chrome colors and the in-window menubar
+
+LookAndFeel stores were filled before QApplication existed, so
+-moz-headerbar and -moz-headerbartext both stayed the light stand-in
+white and the menu, toolbars, and tabs disappeared on a dark palette.
+Refill once Qt is up.
+
+Light-scheme stand-ins for the header-bar colors were missing, so a
+forced-light chrome on a dark desktop was white on white as well.
+
+KWin exports the appmenu protocol even when no panel applet shows it.
+widget.qt.global-menu.* defaulted on, which set menubar[native] and
+hid the in-window bar. Default them off, matching GTK. Turn the prefs
+on when a global-menu applet is actually in use.
+
+Safe to copy onto Firefox. Does not touch comm/.
+
+diff -Naur a/modules/libpref/init/StaticPrefList.yaml b/modules/libpref/init/StaticPrefList.yaml
+--- a/modules/libpref/init/StaticPrefList.yaml	2026-12-03 16:00:55.202887263 +0100
++++ b/modules/libpref/init/StaticPrefList.yaml	2026-12-03 16:00:55.175025024 +0100
+@@ -21424,28 +21424,31 @@
+ 
+ # Whether native global menubar support is enabled (GTK and Qt widgets).
+ # Exports menus via com.canonical.dbusmenu for Plasma/Unity AppMenu.
++# Off by default on Qt, same as GTK. KWin advertises the appmenu protocol
++# even when no panel applet is showing the menu; leaving this on sets
++# menubar[native] and toolkit CSS removes the in-window bar.
+ #if defined(MOZ_WIDGET_QT)
+ # Primary Qt names. Call sites dual-read: widget.qt.* first, then
+ # widget.gtk.* when the qt pref has no user value (legacy configs).
+ - name: widget.qt.global-menu.enabled
+   type: RelaxedAtomicBool
+-  value: true
++  value: false
+   mirror: always
+ 
+ - name: widget.qt.global-menu.wayland.enabled
+   type: RelaxedAtomicBool
+-  value: true
++  value: false
+   mirror: always
+ 
+ # Legacy aliases (same defaults). Used only when widget.qt.* is unset.
+ - name: widget.gtk.global-menu.enabled
+   type: RelaxedAtomicBool
+-  value: true
++  value: false
+   mirror: always
+ 
+ - name: widget.gtk.global-menu.wayland.enabled
+   type: RelaxedAtomicBool
+-  value: true
++  value: false
+   mirror: always
+ 
+ # Qt native QMenu context menus (shortcuts/icons via MenuUtilsQt).
+diff -Naur a/widget/nsXPLookAndFeel.cpp b/widget/nsXPLookAndFeel.cpp
+--- a/widget/nsXPLookAndFeel.cpp	2026-12-03 16:00:55.200503097 +0100
++++ b/widget/nsXPLookAndFeel.cpp	2026-12-03 16:00:55.166607821 +0100
+@@ -629,6 +629,12 @@
+       COLOR(Captiontext, 0x00, 0x00, 0x00)
+       // deprecated in CSS Color Level 4, same as Graytext:
+       COLOR(Inactivecaptiontext, 0x6D, 0x6D, 0x6D)
++      // Not the CSS Canvas pair. Mail chrome paints the toolbox with these;
++      // the white default made the bar and its text the same color.
++      COLOR(MozHeaderbar, 0xF0, 0xF0, 0xF0)
++      COLOR(MozHeaderbarinactive, 0xF0, 0xF0, 0xF0)
++      COLOR(MozHeaderbartext, 0x00, 0x00, 0x00)
++      COLOR(MozHeaderbarinactivetext, 0x6D, 0x6D, 0x6D)
+ 
+       // CSS 2 colors:
+       // deprecated in CSS Color Level 4, same as Canvas/Window:
+diff -Naur a/widget/qt/PACKAGING.md b/widget/qt/PACKAGING.md
+--- a/widget/qt/PACKAGING.md	2026-12-03 16:00:55.203337938 +0100
++++ b/widget/qt/PACKAGING.md	2026-12-03 16:00:55.184393048 +0100
+@@ -37,8 +37,8 @@
+ 
+ - `media.webrtc.capture.allow-pipewire` = true
+ - `media.webrtc.camera.allow-pipewire` = true
+-- `widget.qt.global-menu.enabled` = true (falls back to `widget.gtk.global-menu.enabled`)
+-- `widget.qt.global-menu.wayland.enabled` = true (falls back to `widget.gtk.*`)
++- `widget.qt.global-menu.enabled` = false (falls back to `widget.gtk.global-menu.enabled`)
++- `widget.qt.global-menu.wayland.enabled` = false (falls back to `widget.gtk.*`)
+ - `widget.qt.native-context-menus` = true (falls back to `widget.gtk.native-context-menus`)
+ - `widget.qt.theme.native-controls.enabled` = true (QStyle form controls)
+ - `widget.qt.downloads.launcher-count.enabled` = true (task manager badge)
+@@ -54,7 +54,9 @@
+ 
+ 1. **Screen share** on Wayland and X11 — portal picker appears, video frames
+ 2. **Camera** — portal or V4L2 fallback works in getUserMedia
+-3. **Global menu** — enable app menu widget; File/Edit appear in panel with shortcuts
++3. **Global menu** — set `widget.qt.global-menu.enabled` and
++   `widget.qt.global-menu.wayland.enabled`, then enable the app menu widget;
++   File/Edit appear in the panel. Left at the default, the in-window bar stays.
+ 4. **File open** with `QT_USE_PORTAL=1` — portal FileChooser
+ 5. **Open link** with `QT_USE_PORTAL=1` — portal OpenURI
+ 6. **Context menus** — native QMenu styling, icons/shortcuts where available
+diff -Naur a/widget/qt/nsAppShell.cpp b/widget/qt/nsAppShell.cpp
+--- a/widget/qt/nsAppShell.cpp	2026-12-03 16:00:55.200223393 +0100
++++ b/widget/qt/nsAppShell.cpp	2026-12-03 16:00:55.149443671 +0100
+@@ -9,6 +9,7 @@
+ #include "ScreenHelperQt.h"
+ #include "WakeLockListener.h"
+ #include "mozilla/Hal.h"
++#include "mozilla/LookAndFeel.h"
+ #include "mozilla/StaticPtr.h"
+ #include "mozilla/widget/ScreenManager.h"
+ #include "gfxPlatform.h"
+@@ -639,6 +640,15 @@
+     return NS_ERROR_FAILURE;
+   }
+ 
++  // LookAndFeel is filled before QApplication exists, so header-bar colors
++  // stay on the light stand-ins (bar and text both white) and the chrome
++  // disappears on a dark palette. Refill once Qt's palette is real. Do not
++  // also watch ApplicationPaletteChange: those storms re-entered theme
++  // updates and pegged the CPU. Content processes copy this parent's stores.
++  if (XRE_IsParentProcess()) {
++    LookAndFeel::Refresh();
++  }
++
+   mBridge = new QtAppShellBridge(this);
+ 
+   if (XRE_IsParentProcess()) {
+diff -Naur a/widget/qt/nsLookAndFeel.cpp b/widget/qt/nsLookAndFeel.cpp
+--- a/widget/qt/nsLookAndFeel.cpp	2026-12-03 16:00:55.200364855 +0100
++++ b/widget/qt/nsLookAndFeel.cpp	2026-12-03 16:00:55.157989635 +0100
+@@ -76,6 +76,7 @@
+ 
+ // LookAndFeel is queried before nsAppShell::Init. Do not create QApplication
+ // here (that caused a busy event-loop spin); use stand-ins until Qt is up.
++// nsAppShell::Init calls LookAndFeel::Refresh() once QApplication exists.
+ static bool QtAppReady() {
+   return QApplication::instance() != nullptr;
+ }
