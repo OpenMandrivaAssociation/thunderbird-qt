@@ -1,0 +1,163 @@
+From: OpenMandriva <packager@openmandriva.org>
+Subject: [PATCH] Bug 2054387 - Qt: stop the toplevel activation loop
+
+Two visible chrome windows (the main window and compose, or a dialog)
+answered every demotion with raise() and requestActivate(). On Wayland
+focusWindow() is often null, and during the race neither window is
+isActive(), so the old "someone else is active" checks never fired. Each
+xdg-activation demoted the other window. KWin restacked until the
+compositor died. Closing the main window stopped it because that removed
+one side of the loop.
+
+GTK returns from Show() when visibility does not change, and presents
+only for SetFocus(Raise::Yes) when the toplevel is not already active.
+Match that. ReclaimActivation now returns while any other activatable
+Gecko window is visible, including one that is not yet isActive().
+Activation from a reclaim must not clear the post-click guard, or the
+next deactivate schedules another burst.
+
+The first map of a dialog or secondary toplevel still requests activation
+once. A click still activates the window under the pointer. No-focus
+popups still reclaim their parent when no other chrome window is up.
+
+Safe to copy onto Firefox. Does not touch comm/.
+
+diff -Naur a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+--- a/widget/qt/nsWindow.cpp	2026-12-05 01:24:05.223220135 +0100
++++ b/widget/qt/nsWindow.cpp	2026-12-05 01:24:05.223405598 +0100
+@@ -492,6 +492,10 @@
+   if (!mQtWindow || mIsDestroyed) {
+     return;
+   }
++  // GTK returns when visibility does not change. Repeating Show(true) on a
++  // mapped window must not requestActivate: Gecko calls Show to re-present,
++  // and a second toplevel answering each demotion flickers until KWin dies.
++  const bool wasVisible = mIsVisible;
+   mIsVisible = aState;
+   if (aState) {
+     // Re-apply geometry immediately before show so Wayland xdg_popup gets the
+@@ -537,13 +541,15 @@
+     // Dialogs must surface above the parent. Do not ScheduleChromeLifecycle
+     // reclaim on the dialog itself — delayed requestActivate after the modal
+     // closes races destruction and has crashed on dialog dismiss.
+-    if (mWindowType == WindowType::Dialog && !mIsAlert) {
++    // Only on the hidden→visible transition. A later Show(true) is not a new
++    // window and must not steal activation from the other toplevel.
++    if (!wasVisible && mWindowType == WindowType::Dialog && !mIsAlert) {
+       mQtWindow->raise();
+       mQtWindow->requestActivate();
+       mQtWindow->requestUpdate();
+       Invalidate(LayoutDeviceIntRect(0, 0, mBounds.width, mBounds.height));
+-    } else if (mWindowType == WindowType::TopLevel && !mIsAlert &&
+-               !mUseHardwarePresent) {
++    } else if (!wasVisible && mWindowType == WindowType::TopLevel &&
++               !mIsAlert && !mUseHardwarePresent) {
+       // Secondary top-levels (compose) use SW present: ensure platform surface
+       // + a first paint so they are not blank/invisible next to the main window.
+       if (!mQtWindow->handle()) {
+@@ -570,7 +576,7 @@
+     const bool noStealFocus =
+         mIsAlert || isNoFocusPopup ||
+         (mAlwaysOnTop && mPiPType != PiPType::DocumentPiP);
+-    if (noStealFocus && mTransientParentWidget) {
++    if (!wasVisible && noStealFocus && mTransientParentWidget) {
+       // Tooltips fire constantly over the message list. Raising/activating the
+       // parent on every tip map causes 1px Wayland configure thrash (rows
+       // appear to jitter). Menus/panels still need the parent reclaim.
+@@ -578,8 +584,9 @@
+         mTransientParentWidget->ReclaimActivation();
+         mTransientParentWidget->ScheduleChromeLifecycleReclaim();
+       }
+-    } else if (!IsPopup() && !mIsAlert && ShouldAcceptActivate()) {
+-      // Dialog/top-level: raise this window only (not parent).
++    } else if (!wasVisible && !IsPopup() && !mIsAlert &&
++               ShouldAcceptActivate()) {
++      // Dialog/top-level: raise this window only (not parent). Once, on map.
+       ReclaimActivation();
+       ScheduleChromeLifecycleReclaim();
+     }
+@@ -711,12 +718,15 @@
+   // owning tab (GTK focus_on_map=false / Win SW_SHOWNOACTIVATE).
+   const bool allowActivate =
+       (!mAlwaysOnTop || mPiPType == PiPType::DocumentPiP) && !mIsAlert;
+-  if (aRaise == Raise::Yes) {
+-    mQtWindow->raise();
+-  }
+-  if (allowActivate) {
+-    mQtWindow->requestActivate();
++  // Raise::No is EnsureCurrentWidgetFocused: keyboard focus inside the
++  // window Gecko already considers focused. requestActivate here runs on
++  // every focus change and the other toplevel answers, so the two windows
++  // flicker. GTK presents only for Raise::Yes, and only if not already active.
++  if (aRaise != Raise::Yes || !allowActivate || mQtWindow->isActive()) {
++    return;
+   }
++  mQtWindow->raise();
++  mQtWindow->requestActivate();
+ }
+ 
+ LayoutDeviceIntRect nsWindow::GetBounds() { return mBounds; }
+@@ -1003,31 +1013,12 @@
+     return;
+   }
+   // Never pull activation off compose / prefs / another messenger window.
+-  // Reply/Forward open a new TopLevel right after a click on 3pane; the
+-  // post-click demotion reclaim used to requestActivate(this) and bury
+-  // compose (hover-only toolbar, “Reply does nothing”).
+-  if (QWindow* focused = QGuiApplication::focusWindow()) {
+-    if (auto* bridge = qobject_cast<QtWindowBridge*>(focused)) {
+-      if (nsWindow* w = bridge->GetWidget()) {
+-        if (w != this && w->ShouldAcceptActivate()) {
+-          return;
+-        }
+-      }
+-    }
+-  }
+-  for (QWindow* win : QGuiApplication::allWindows()) {
+-    if (win == mQtWindow.get() || !win->isVisible() || !win->isActive()) {
+-      continue;
+-    }
+-    auto* bridge = qobject_cast<QtWindowBridge*>(win);
+-    if (!bridge) {
+-      continue;
+-    }
+-    if (nsWindow* w = bridge->GetWidget()) {
+-      if (w != this && w->ShouldAcceptActivate()) {
+-        return;
+-      }
+-    }
++  // isActive() is the wrong test: while the two windows are fighting, neither
++  // is active yet, so both raise() and requestActivate(). Each xdg-activation
++  // demotes the other. KWin restacks until the compositor dies. Closing the
++  // main window stops it because that removes one side of the loop.
++  if (OtherActivatableGeckoWindowVisible()) {
++    return;
+   }
+   // Always raise for stacking. Only requestActivate when inactive — calling
+   // requestActivate while already active can race KWin xdg-activation and
+@@ -2286,7 +2277,9 @@
+     return;
+   }
+   if (aActive) {
+-    mPostClickReclaimScheduled = false;
++    // Leave mPostClickReclaimScheduled set. Clearing it here re-armed the
++    // next deactivate (this activate was caused by our own reclaim), so the
++    // two toplevels scheduled a new burst on every cycle.
+     DispatchActivateEvent(true);
+     return;
+   }
+diff -Naur a/widget/qt/nsWindow.h b/widget/qt/nsWindow.h
+--- a/widget/qt/nsWindow.h	2026-12-05 01:24:05.223297256 +0100
++++ b/widget/qt/nsWindow.h	2026-12-05 01:24:05.223474219 +0100
+@@ -112,8 +112,9 @@
+   // True when this window may become the active chrome window (not PiP/alert).
+   bool ShouldAcceptActivate() const;
+ 
+-  // One-shot raise+requestActivate. Focus handlers may schedule at most one
+-  // post-click burst (guarded); they must not re-arm from reclaim itself.
++  // One-shot raise+requestActivate. Refuses to run while another chrome
++  // window is visible. Focus handlers may schedule at most one post-click
++  // burst; activation from that burst must not re-arm it.
+   void ReclaimActivation();
+   void ScheduleReclaimActivation();
+   void ScheduleReclaimActivationAfter(int aDelayMs);

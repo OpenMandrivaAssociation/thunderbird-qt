@@ -381,6 +381,14 @@ Patch145:	0046-Bug-2054387-Thunderbird-thread-pane-stable-row-heights.patch
 # and the Wayland appmenu protocol hid the in-window menubar with no panel
 # applet to replace it. Safe to copy onto Firefox.
 Patch146:	0047-Bug-2054387-Qt-restore-chrome-colors-and-menubar.patch
+# Main and secondary windows stole activation from each other. Show() and
+# SetFocus(Raise::No) kept calling requestActivate, and during the race
+# neither window was isActive(), so both fired xdg-activation until KWin
+# died. Closing one window stopped it. Safe to copy onto Firefox.
+Patch147:	0048-Bug-2054387-Qt-stop-toplevel-activation-loop.patch
+# Ctrl+letter arrived as a C0 control character, so XUL shortcuts such as
+# Ctrl+W and Ctrl+Q never matched. Safe to copy onto Firefox.
+Patch148:	0049-Bug-2054387-Qt-shortcuts-use-unmodified-key.patch
 # Do not prompt to become the default mail client on first launch.
 Patch201:	mozilla-thunderbird-default-mailer.patch
 

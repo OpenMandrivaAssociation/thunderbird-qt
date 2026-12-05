@@ -1,0 +1,88 @@
+From: OpenMandriva <packager@openmandriva.org>
+Subject: [PATCH] Bug 2054387 - Qt: match shortcuts from the unmodified key
+
+xkb turns Ctrl+letter into a C0 control character. Ctrl+W arrives as
+U+0017, and Gecko drops char codes below space when it looks for a
+<key key="w"> handler, so Ctrl+W, Ctrl+Q and the other accelerator
+chords do nothing. Qt::Key is already the Latin key without that
+transformation. Report that character, which is what GTK does.
+
+Plain text is unchanged, including AltGr characters. Safe to copy onto
+Firefox. Does not touch comm/.
+
+diff -Naur a/widget/qt/nsWindow.cpp b/widget/qt/nsWindow.cpp
+--- a/widget/qt/nsWindow.cpp	2026-12-05 18:50:01.897244285 +0100
++++ b/widget/qt/nsWindow.cpp	2026-12-05 18:50:01.897664281 +0100
+@@ -2443,11 +2443,36 @@
+       break;
+   }
+ 
++  // xkb reports Ctrl+letter as a C0 control (Ctrl+W is U+0017). Gecko's
++  // shortcut matcher ignores char codes below space, so <key key="w"> never
++  // matches and Ctrl+W / Ctrl+Q do nothing. Qt::Key is the unmodified Latin
++  // key. Use that, as GTK does with the keysym before the Control transform.
++  const bool controlChar =
++      text.size() == 1 &&
++      (text.at(0).unicode() < 0x20 || text.at(0).unicode() == 0x7F);
++  QString effective = controlChar ? QString() : text;
++  const bool chord =
++      aEvent.mModifiers & (MODIFIER_CONTROL | MODIFIER_ALT | MODIFIER_META);
++  if (effective.isEmpty()) {
++    if (key >= Qt::Key_A && key <= Qt::Key_Z) {
++      char16_t ch = char16_t(key);
++      if (!(aEvent.mModifiers & MODIFIER_SHIFT)) {
++        ch = char16_t(key - Qt::Key_A + 'a');
++      }
++      effective = QString(QChar(ch));
++    } else if (key >= Qt::Key_0 && key <= Qt::Key_9) {
++      effective = QString(QChar(char16_t(key)));
++    } else if ((controlChar || chord) && key >= 0x20 && key <= 0x7E) {
++      // Qt::Key for ASCII punctuation is the character (Key_Plus == '+').
++      effective = QString(QChar(char16_t(key)));
++    }
++  }
++
+   // Printable / text-producing keys.
+-  if (!text.isEmpty()) {
++  if (!effective.isEmpty()) {
+     aEvent.mKeyNameIndex = KEY_NAME_INDEX_USE_STRING;
+-    aEvent.mKeyValue.Assign(reinterpret_cast<const char16_t*>(text.utf16()),
+-                            text.size());
++    aEvent.mKeyValue.Assign(
++        reinterpret_cast<const char16_t*>(effective.utf16()), effective.size());
+     // Prefer Latin letter/digit keyCodes from Qt::Key when available.
+     if (key >= Qt::Key_A && key <= Qt::Key_Z) {
+       aEvent.mKeyCode = uint32_t(key);  // matches NS_VK_A..NS_VK_Z
+@@ -2456,31 +2481,12 @@
+     } else if (key == Qt::Key_Space) {
+       aEvent.mKeyCode = NS_VK_SPACE;
+     } else {
+-      const char16_t ch = text[0].unicode();
++      const char16_t ch = effective[0].unicode();
+       aEvent.mKeyCode = WidgetUtils::ComputeKeyCodeFromChar(uint32_t(ch));
+     }
+     return;
+   }
+ 
+-  // Empty text: still map A–Z / 0–9 for Ctrl/Alt chords.
+-  if (key >= Qt::Key_A && key <= Qt::Key_Z) {
+-    aEvent.mKeyNameIndex = KEY_NAME_INDEX_USE_STRING;
+-    char16_t ch = char16_t(key);
+-    if (!(aEvent.mModifiers & MODIFIER_SHIFT)) {
+-      ch = char16_t(key - Qt::Key_A + 'a');
+-    }
+-    aEvent.mKeyValue.Assign(&ch, 1);
+-    aEvent.mKeyCode = uint32_t(key);
+-    return;
+-  }
+-  if (key >= Qt::Key_0 && key <= Qt::Key_9) {
+-    aEvent.mKeyNameIndex = KEY_NAME_INDEX_USE_STRING;
+-    char16_t ch = char16_t(key);
+-    aEvent.mKeyValue.Assign(&ch, 1);
+-    aEvent.mKeyCode = uint32_t(key);
+-    return;
+-  }
+-
+   aEvent.mKeyNameIndex = KEY_NAME_INDEX_Unidentified;
+   aEvent.mKeyCode = 0;
+ }
